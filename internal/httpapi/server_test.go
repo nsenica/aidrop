@@ -1323,6 +1323,75 @@ func TestPublicCatalogPagesListProjectsArtifactsAndEmptyStates(t *testing.T) {
 	assertCatalogNoStore(t, "missing project", missing)
 }
 
+func TestPublicProjectCatalogOrdersArtifactsByModificationTime(t *testing.T) {
+	const token = "catalog-order-secret"
+	handler, _ := newTestService(t, token)
+
+	older := performRequest(handler, http.MethodPost, "/api/v1/projects/catalog/artifacts/alpha", token, "text/html", []byte("alpha v1"))
+	if older.Code != http.StatusCreated {
+		t.Fatalf("create alpha status=%d body=%s", older.Code, older.Body.String())
+	}
+	time.Sleep(time.Millisecond)
+	newer := performRequest(handler, http.MethodPost, "/api/v1/projects/catalog/artifacts/zeta", token, "text/html", []byte("zeta v1"))
+	if newer.Code != http.StatusCreated {
+		t.Fatalf("create zeta status=%d body=%s", newer.Code, newer.Body.String())
+	}
+
+	page := performRequest(handler, http.MethodGet, "/p/catalog/", "", "", nil)
+	if page.Code != http.StatusOK {
+		t.Fatalf("catalog page status=%d body=%s", page.Code, page.Body.String())
+	}
+	assertCatalogNoStore(t, "ordered project", page)
+	body := page.Body.String()
+	zetaPosition := strings.Index(body, `href="/p/catalog/zeta/">zeta</a>`)
+	alphaPosition := strings.Index(body, `href="/p/catalog/alpha/">alpha</a>`)
+	if zetaPosition < 0 || alphaPosition < 0 || zetaPosition > alphaPosition {
+		t.Fatalf("project page order=%d/%d, want zeta before alpha: %s", zetaPosition, alphaPosition, body)
+	}
+
+	list := performRequest(handler, http.MethodGet, "/api/v1/projects/catalog/artifacts", token, "", nil)
+	if list.Code != http.StatusOK {
+		t.Fatalf("REST artifact list status=%d body=%s", list.Code, list.Body.String())
+	}
+	var artifacts []storage.Metadata
+	if err := json.Unmarshal(list.Body.Bytes(), &artifacts); err != nil {
+		t.Fatalf("decode REST artifact list: %v", err)
+	}
+	if len(artifacts) != 2 || artifacts[0].Artifact != "alpha" || artifacts[1].Artifact != "zeta" {
+		t.Fatalf("REST artifact order=%v, want alphabetical alpha,zeta", artifacts)
+	}
+
+	replaced := performRequest(handler, http.MethodPut, "/api/v1/projects/catalog/artifacts/alpha", token, "text/html", []byte("alpha v2"))
+	if replaced.Code != http.StatusOK {
+		t.Fatalf("replace alpha status=%d body=%s", replaced.Code, replaced.Body.String())
+	}
+	page = performRequest(handler, http.MethodGet, "/p/catalog/", "", "", nil)
+	if page.Code != http.StatusOK {
+		t.Fatalf("catalog page after replace status=%d body=%s", page.Code, page.Body.String())
+	}
+	body = page.Body.String()
+	alphaPosition = strings.Index(body, `href="/p/catalog/alpha/">alpha</a>`)
+	zetaPosition = strings.Index(body, `href="/p/catalog/zeta/">zeta</a>`)
+	if alphaPosition < 0 || zetaPosition < 0 || alphaPosition > zetaPosition {
+		t.Fatalf("project page order after replace=%d/%d, want alpha before zeta: %s", alphaPosition, zetaPosition, body)
+	}
+
+	tie := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	tiePage, err := renderProjectPage("catalog", []storage.Metadata{
+		{Artifact: "zeta", PublicURL: "/p/catalog/zeta/", ModifiedAt: tie},
+		{Artifact: "alpha", PublicURL: "/p/catalog/alpha/", ModifiedAt: tie},
+	}, true)
+	if err != nil {
+		t.Fatalf("render tie page: %v", err)
+	}
+	tieBody := string(tiePage)
+	alphaPosition = strings.Index(tieBody, `href="/p/catalog/alpha/">alpha</a>`)
+	zetaPosition = strings.Index(tieBody, `href="/p/catalog/zeta/">zeta</a>`)
+	if alphaPosition < 0 || zetaPosition < 0 || alphaPosition > zetaPosition {
+		t.Fatalf("tie order=%d/%d, want alpha before zeta: %s", alphaPosition, zetaPosition, tieBody)
+	}
+}
+
 func assertCatalogNoStore(t *testing.T, name string, response *httptest.ResponseRecorder) {
 	t.Helper()
 	if got := response.Header().Get("Cache-Control"); got != "no-store" {
