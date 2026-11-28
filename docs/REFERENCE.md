@@ -239,7 +239,9 @@ authentication:
 
 - `/` is a project index with links to each `/p/{project}/` page.
 - `/p/{project}/` lists that project's artifacts with their format, modification
-  time, and direct view links such as `/p/{project}/{artifact}/`.
+  time, and direct view links such as `/p/{project}/{artifact}/`. The default
+  order is newest modification first; artifacts with the same modification time
+  are ordered alphabetically by artifact slug.
 
 Public catalog pages send `Cache-Control: no-store` so a cached index does not
 hide newly published, updated, or deleted projects and artifacts.

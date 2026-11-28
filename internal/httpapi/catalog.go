@@ -5,6 +5,7 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
+	"sort"
 	"strconv"
 	"time"
 
@@ -180,8 +181,15 @@ func renderProjectIndex(projects []string) ([]byte, error) {
 }
 
 func renderProjectPage(project string, artifacts []storage.Metadata, found bool) ([]byte, error) {
+	orderedArtifacts := append([]storage.Metadata(nil), artifacts...)
+	sort.SliceStable(orderedArtifacts, func(i, j int) bool {
+		if !orderedArtifacts[i].ModifiedAt.Equal(orderedArtifacts[j].ModifiedAt) {
+			return orderedArtifacts[i].ModifiedAt.After(orderedArtifacts[j].ModifiedAt)
+		}
+		return orderedArtifacts[i].Artifact < orderedArtifacts[j].Artifact
+	})
 	pageArtifacts := make([]artifactListing, 0, len(artifacts))
-	for _, artifact := range artifacts {
+	for _, artifact := range orderedArtifacts {
 		modified := artifact.ModifiedAt.UTC()
 		pageArtifacts = append(pageArtifacts, artifactListing{
 			Artifact:       artifact.Artifact,
