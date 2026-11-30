@@ -1,0 +1,13 @@
+{
+  "name": "aidrop-browser-qualification",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Real-browser qualification suite for AI Drop artifact serving",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed"
+  },
+  "devDependencies": {
+    "playwright": "1.55.0"
+  }
+}
