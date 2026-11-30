@@ -91,7 +91,7 @@ try { if (window.opener) window.opener.document.body.dataset.openerTouched = 'ye
 const logoSVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="green"/></svg>');
 const activeSVG = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><title>safe SVG</title><script>document.title="svg-script-ran"; parent.document.body.dataset.svgTouched="yes"</script><rect width="10" height="10"/></svg>');
 const xhtml = Buffer.from('<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>safe XHTML</title></head><body><script>document.title="xhtml-script-ran"; parent.document.body.dataset.xhtmlTouched="yes"</script><p>XHTML fixture</p></body></html>');
-const xml = Buffer.from('<?xml version="1.0"?><root><script>document.title="xml-script-ran"; parent.document.body.dataset.xmlTouched="yes"</script><value>XML fixture</value></root>');
+const xml = Buffer.from('<?xml version="1.0"?><root><script id="native-inert-script">document.title="xml-script-ran"; parent.document.body.dataset.xmlTouched="yes"</script><value>XML fixture</value></root>');
 const unknown = Buffer.from('unknown-file-download');
 
 const zipEntries = {

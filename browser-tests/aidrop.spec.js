@@ -14,7 +14,24 @@ test.describe.configure({ mode: 'serial' });
 
 const baseURL = process.env.AIDROP_TEST_BASE_URL || 'http://127.0.0.1:17420';
 const token = process.env.AIDROP_TEST_TOKEN || 'aidrop-browser-suite-token';
+const documentFixtures = [
+  { pathname: 'images/active.svg', label: 'SVG', root: 'svg', safeTitle: 'safe SVG', scriptTitle: 'svg-script-ran', parentMarker: 'svgTouched' },
+  { pathname: 'documents/page.xhtml', label: 'XHTML', root: 'html', safeTitle: 'safe XHTML', scriptTitle: 'xhtml-script-ran', parentMarker: 'xhtmlTouched' },
+  { pathname: 'documents/page.xml', label: 'XML', root: 'body', nativeInertScript: true },
+];
 let fixture;
+let browserEvidence;
+
+function writeBrowserEvidence() {
+  fs.writeFileSync(path.join(__dirname, 'test-results', 'browser-evidence.json'), `${JSON.stringify(browserEvidence, null, 2)}\n`);
+}
+
+async function recordLocationOrigin(label, pageOrFrame) {
+  const origin = await pageOrFrame.evaluate(() => location.origin);
+  browserEvidence.locationOrigins[label] = origin;
+  writeBrowserEvidence();
+  return origin;
+}
 
 async function responseBytes(response) {
   return Buffer.from(await response.arrayBuffer());
@@ -93,19 +110,83 @@ async function artifactFrame(page) {
   return frame;
 }
 
+async function appendDocumentFrame(page, url, name) {
+  await page.evaluate(({ frameName, frameURL }) => {
+    const frame = document.createElement('iframe');
+    frame.id = frameName;
+    frame.name = frameName;
+    document.body.append(frame);
+    frame.src = frameURL;
+  }, { frameName: name, frameURL: url });
+  const frame = page.frame({ name });
+  assert.ok(frame, `${name} should be attached`);
+  await frame.waitForLoadState('domcontentloaded');
+  return { frame, name };
+}
+
+async function installCSPFreeResponse(page, url) {
+  const handler = async (route) => {
+    const response = await route.fetch();
+    const headers = { ...response.headers() };
+    assert.equal(headers['content-security-policy'], 'sandbox', 'control starts with the service sandbox header');
+    delete headers['content-security-policy'];
+    await route.fulfill({ status: response.status(), headers, body: await response.body() });
+  };
+  await page.route(url, handler);
+  return () => page.unroute(url, handler);
+}
+
+async function parentCanReadFrame(page, frameName) {
+  return page.evaluate((name) => {
+    try {
+      return document.getElementById(name).contentWindow.document.documentElement ? 'accessible' : 'blocked';
+    } catch (_) {
+      return 'blocked';
+    }
+  }, frameName);
+}
+
+async function openArtifactFromTrustedShell(context, url, name) {
+  const opener = await context.newPage();
+  await opener.goto(`${baseURL}/p/${PROJECT}/${HTML_ARTIFACT}/`);
+  await opener.evaluate(({ popupName, popupURL }) => {
+    const button = document.createElement('button');
+    button.id = `${popupName}-open`;
+    button.type = 'button';
+    button.textContent = 'Open document';
+    button.addEventListener('click', () => { window.__aidropTestPopup = window.open(popupURL, '_blank'); });
+    document.body.append(button);
+  }, { popupName: name, popupURL: url });
+  const popupPromise = opener.waitForEvent('popup');
+  await opener.locator(`#${name}-open`).click();
+  const popup = await popupPromise;
+  await popup.waitForLoadState('domcontentloaded');
+  return { opener, popup };
+}
+
 test.beforeAll(async ({ browser }) => {
   fixture = await setupArtifacts(baseURL, token);
   const browserVersion = browser.version();
-  const evidence = {
+  browserEvidence = {
     browser: { name: 'chromium', version: browserVersion },
     unavailableEngines: ['firefox', 'webkit'],
     baseURL,
     service: 'actual Go binary built from ./cmd/aidrop',
     fixtureRoutes: ['public direct', 'embedded content', 'authenticated extracted file', 'authenticated source'],
+    locationOrigins: {},
+    policyEvidence: {
+      cspFreeActiveScriptControls: [],
+      cspSandboxIsolationContexts: [],
+      nativeXMLInertnessControl: null,
+    },
   };
   fs.mkdirSync(path.join(__dirname, 'test-results'), { recursive: true });
-  fs.writeFileSync(path.join(__dirname, 'test-results', 'browser-evidence.json'), `${JSON.stringify(evidence, null, 2)}\n`);
+  writeBrowserEvidence();
   console.log(`AI Drop browser evidence: Chromium ${browserVersion}; unavailable engines: Firefox, WebKit`);
+});
+
+test.afterAll(async () => {
+  if (browserEvidence) writeBrowserEvidence();
 });
 
 test('HTTP serving policy covers MIME, sandbox, downloads, HEAD, and source bytes', async () => {
@@ -189,14 +270,14 @@ test('standalone HTML stays isolated in direct, iframe, and opener navigation', 
   await openerShell.close();
 });
 
-test('SVG, XHTML, and XML scripts do not execute in browser documents', async ({ page }) => {
-  for (const [name, expectedTitle] of [['images/active.svg', 'safe SVG'], ['documents/page.xhtml', 'safe XHTML'], ['documents/page.xml', '']]) {
+test('SVG, XHTML, and XML direct routes load with their documented representations', async ({ page }) => {
+  for (const documentFixture of documentFixtures) {
     const routes = [
-      { name: 'public direct', url: publicPath(name) },
-      { name: 'embedded content', url: publicContent(name) },
+      { name: 'public direct', url: publicPath(documentFixture.pathname) },
+      { name: 'embedded content', url: publicContent(documentFixture.pathname) },
       {
         name: 'authenticated extracted file',
-        url: `${baseURL}/api/v1/projects/${PROJECT}/artifacts/${ZIP_ARTIFACT}/files/${name}`,
+        url: `${baseURL}/api/v1/projects/${PROJECT}/artifacts/${ZIP_ARTIFACT}/files/${documentFixture.pathname}`,
         authenticated: true,
       },
     ];
@@ -207,12 +288,115 @@ test('SVG, XHTML, and XML scripts do not execute in browser documents', async ({
       if (route.authenticated) await page.route(route.url, authorize);
       try {
         const response = await page.goto(route.url);
-        assert.equal(response.status(), 200, `${route.name} ${name}`);
-        await expect.poll(() => page.title()).not.toMatch(/script-ran/);
-        if (expectedTitle) assert.equal(await page.title(), expectedTitle, `${route.name} ${name} retains inert title`);
+        assert.equal(response.status(), 200, `${route.name} ${documentFixture.pathname}`);
+        await recordLocationOrigin(`direct:${documentFixture.label}:${route.name}`, page);
+        if (documentFixture.nativeInertScript) {
+          const documentInfo = await page.evaluate(() => ({
+            contentType: document.contentType,
+            renderedText: document.documentElement.textContent,
+          }));
+          assert.equal(documentInfo.contentType, 'application/xml', `${route.name} keeps XML MIME`);
+          assert.match(documentInfo.renderedText, /xml-script-ran/, `${route.name} retains the XML fixture's inert script payload`);
+        } else {
+          await expect.poll(() => page.title()).not.toMatch(/script-ran/);
+          assert.equal(await page.title(), documentFixture.safeTitle, `${route.name} ${documentFixture.label} script stays blocked`);
+        }
       } finally {
         if (route.authenticated) await page.unroute(route.url, authorize);
       }
+    }
+  }
+});
+
+test('CSP-free controls prove SVG and XHTML scripts are executable and XML is natively inert', async ({ page }) => {
+  for (const documentFixture of documentFixtures.filter((item) => !item.nativeInertScript)) {
+    const url = publicContent(documentFixture.pathname);
+    await page.goto(`${baseURL}/p/${PROJECT}/${HTML_ARTIFACT}/`);
+    const removeCSP = await installCSPFreeResponse(page, url);
+    try {
+      const responsePromise = page.waitForResponse((response) => response.url() === url);
+      const { frame } = await appendDocumentFrame(page, url, `control-${documentFixture.label.toLowerCase()}`);
+      await frame.locator(documentFixture.root).waitFor({ state: 'attached' });
+      const response = await responsePromise;
+      assert.equal(response.headers()['content-security-policy'], undefined, `${documentFixture.label} control response omits the sandbox header`);
+      assert.equal(await frame.evaluate(() => document.title), documentFixture.scriptTitle, `${documentFixture.label} script runs when CSP is removed`);
+      const origin = await recordLocationOrigin(`csp-free-control:${documentFixture.label}:iframe`, frame);
+      assert.equal(origin, new URL(baseURL).origin, `${documentFixture.label} control is same-origin without CSP`);
+      browserEvidence.policyEvidence.cspFreeActiveScriptControls.push(`${documentFixture.label}: script executed after removing only Content-Security-Policy`);
+      writeBrowserEvidence();
+    } finally {
+      await removeCSP();
+    }
+  }
+
+  const xmlFixture = documentFixtures.find((item) => item.nativeInertScript);
+  const xmlURL = publicContent(xmlFixture.pathname);
+  await page.goto(`${baseURL}/p/${PROJECT}/${HTML_ARTIFACT}/`);
+  const removeCSP = await installCSPFreeResponse(page, xmlURL);
+  try {
+    const response = await page.goto(xmlURL);
+    assert.equal(response.headers()['content-security-policy'], undefined, 'XML control response omits the sandbox header');
+    assert.equal(await page.evaluate(() => document.contentType), 'application/xml', 'control remains an XML document');
+    assert.match(await page.evaluate(() => document.documentElement.textContent), /xml-script-ran/);
+    assert.notEqual(await page.title(), 'xml-script-ran', 'generic XML script element remains natively inert without CSP');
+    await recordLocationOrigin('csp-free-control:XML:direct', page);
+    browserEvidence.policyEvidence.nativeXMLInertnessControl = 'The XML response contained the script payload with CSP removed, but the browser did not execute it.';
+    writeBrowserEvidence();
+  } finally {
+    await removeCSP();
+  }
+});
+
+test('CSP sandbox isolates SVG, XHTML, and XML in unsandboxed iframes and openers', async ({ page, context }) => {
+  for (const documentFixture of documentFixtures) {
+    const url = publicContent(documentFixture.pathname);
+    const iframeName = `sandbox-${documentFixture.label.toLowerCase()}`;
+    await page.goto(`${baseURL}/p/${PROJECT}/${HTML_ARTIFACT}/`);
+    const frameResponsePromise = page.waitForResponse((response) => response.url() === url);
+    const { frame } = await appendDocumentFrame(page, url, iframeName);
+    const frameResponse = await frameResponsePromise;
+    assert.equal(frameResponse.headers()['content-security-policy'], 'sandbox', `${documentFixture.label} iframe gets the service CSP sandbox`);
+    assert.equal(await page.locator(`#${iframeName}`).getAttribute('sandbox'), null, `${documentFixture.label} iframe has no parent-added sandbox attribute`);
+    if (!documentFixture.nativeInertScript) await frame.locator(documentFixture.root).waitFor({ state: 'attached' });
+    else assert.equal(await frame.evaluate(() => document.contentType), 'application/xml', 'isolated frame remains an XML document');
+    assert.equal(await parentCanReadFrame(page, iframeName), 'blocked', `${documentFixture.label} response CSP blocks parent DOM access`);
+    await assertStorageBlocked(frame, `${documentFixture.label} sandboxed iframe`);
+    await recordLocationOrigin(`sandbox:${documentFixture.label}:iframe`, frame);
+    browserEvidence.policyEvidence.cspSandboxIsolationContexts.push(`${documentFixture.label}: CSP sandbox response blocks iframe parent DOM and storage access; iframe has no sandbox attribute`);
+    if (documentFixture.nativeInertScript) {
+      assert.match(await frame.evaluate(() => document.documentElement.textContent), /xml-script-ran/);
+    } else {
+      assert.equal(await frame.evaluate(() => document.title), documentFixture.safeTitle, `${documentFixture.label} script stays blocked with CSP`);
+      assert.equal(await page.locator('body').getAttribute(`data-${documentFixture.parentMarker}`), null, `${documentFixture.label} cannot alter the trusted shell`);
+    }
+    writeBrowserEvidence();
+
+    const popupName = `sandbox-popup-${documentFixture.label.toLowerCase()}`;
+    const { opener, popup } = await openArtifactFromTrustedShell(context, url, popupName);
+    try {
+      if (!documentFixture.nativeInertScript) await popup.locator(documentFixture.root).waitFor({ state: 'attached' });
+      const openerAccess = await opener.evaluate(() => {
+        try {
+          return window.__aidropTestPopup.document.documentElement ? 'accessible' : 'blocked';
+        } catch (_) {
+          return 'blocked';
+        }
+      });
+      assert.equal(openerAccess, 'blocked', `${documentFixture.label} response CSP blocks opener DOM access`);
+      await assertStorageBlocked(popup, `${documentFixture.label} sandboxed opener`);
+      await recordLocationOrigin(`sandbox:${documentFixture.label}:opener`, popup);
+      browserEvidence.policyEvidence.cspSandboxIsolationContexts.push(`${documentFixture.label}: CSP sandbox response blocks opener DOM and storage access`);
+      if (documentFixture.nativeInertScript) {
+        assert.equal(await popup.evaluate(() => document.contentType), 'application/xml', 'isolated opener remains an XML document');
+        assert.match(await popup.evaluate(() => document.documentElement.textContent), /xml-script-ran/);
+      } else {
+        assert.equal(await popup.evaluate(() => document.title), documentFixture.safeTitle, `${documentFixture.label} script stays blocked in opener navigation`);
+        assert.equal(await opener.locator('body').getAttribute(`data-${documentFixture.parentMarker}`), null, `${documentFixture.label} cannot alter the trusted opener`);
+      }
+      writeBrowserEvidence();
+    } finally {
+      await popup.close();
+      await opener.close();
     }
   }
 });
