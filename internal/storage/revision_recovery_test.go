@@ -66,6 +66,63 @@ func TestV2RecoveryRejectsSelectedIndexWithOmittedRevision(t *testing.T) {
 	}
 }
 
+func TestV2RecoveryRejectsHistoricalZIPManifestWithOmittedFile(t *testing.T) {
+	dir := t.TempDir()
+	r := openTestV2(t, dir)
+	firstInput := zipPublication(t, "site", "first")
+	latestInput := zipPublication(t, "site", "latest")
+	first := publishTestRevision(t, r, firstInput, false)
+	latest := publishTestRevision(t, r, latestInput, true)
+	checkStoredRevision(t, r, first, firstInput)
+	payloadDir := r.payloadDir("alpha", "site", first.RevisionID)
+	oldIndex := filepath.Join(r.projectsDir, "alpha", "site", revisionIndexesDir, first.RevisionID+".json")
+	closeTestV2(t, r)
+
+	manifestPath := filepath.Join(payloadDir, revisionManifestName)
+	original, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editRevisionManifestFixture(t, manifestPath, func(revision *Revision) {
+		delete(revision.Files, "assets/app.js")
+	})
+	reopened, err := OpenV2(dir)
+	if reopened != nil {
+		closeTestV2(t, reopened)
+	}
+	if !errors.Is(err, ErrCorrupt) {
+		t.Errorf("recovery returned %v, want corruption for omitted ZIP asset", err)
+	}
+	if _, err := os.Stat(oldIndex); err != nil {
+		t.Errorf("recovery discarded the old index: %v", err)
+	}
+	assetPath := filepath.Join(payloadDir, "site", "assets", "app.js")
+	if body, err := os.ReadFile(assetPath); err != nil || !bytes.Equal(body, firstInput.SiteFiles["assets/app.js"]) {
+		t.Errorf("historical asset after failed recovery = %q, %v", body, err)
+	}
+
+	writeRevisionFixture(t, manifestPath, original)
+	r = openTestV2(t, dir)
+	assertRevisionPathAbsent(t, oldIndex)
+	assertRevisionIDs(t, r, "alpha", "site", first.RevisionID, latest.RevisionID)
+	checkStoredRevision(t, r, first, firstInput)
+	checkStoredRevision(t, r, latest, latestInput)
+}
+
+func editRevisionManifestFixture(t *testing.T, path string, edit func(*Revision)) {
+	t.Helper()
+	var revision Revision
+	if err := readRevisionJSON(path, &revision); err != nil {
+		t.Fatal(err)
+	}
+	edit(&revision)
+	body, err := json.Marshal(revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRevisionFixture(t, path, body)
+}
+
 func writeP02Head(t *testing.T, artifactDir string, latest Revision) {
 	t.Helper()
 	body, err := json.Marshal(map[string]string{
@@ -188,6 +245,15 @@ func TestV2RecoveryPreservesEvidenceAcrossCatalogOnCorruption(t *testing.T) {
 		{"corrupt historical manifest", func(first, _ Revision) string {
 			return filepath.Join(revisionsDirectory, first.RevisionID, revisionManifestName)
 		}, corruptFixture},
+		{"ZIP declared as standalone", func(first, _ Revision) string {
+			return filepath.Join(revisionsDirectory, first.RevisionID, revisionManifestName)
+		}, func(t *testing.T, path string) {
+			editRevisionManifestFixture(t, path, func(revision *Revision) {
+				revision.Format = FormatHTML
+				revision.EntryPoint = ""
+				revision.Files = nil
+			})
+		}},
 		{"corrupt historical source", func(first, _ Revision) string {
 			return filepath.Join(revisionsDirectory, first.RevisionID, "source")
 		}, corruptFixture},
@@ -197,6 +263,9 @@ func TestV2RecoveryPreservesEvidenceAcrossCatalogOnCorruption(t *testing.T) {
 		{"corrupt non-entry ZIP asset", func(first, _ Revision) string {
 			return filepath.Join(revisionsDirectory, first.RevisionID, "site", "assets", "app.js")
 		}, corruptFixture},
+		{"missing non-entry ZIP asset", func(first, _ Revision) string {
+			return filepath.Join(revisionsDirectory, first.RevisionID, "site", "assets", "app.js")
+		}, removeFixture},
 		{"ZIP asset parent symlink", func(first, _ Revision) string {
 			return filepath.Join(revisionsDirectory, first.RevisionID, "site", "assets")
 		}, func(t *testing.T, path string) {

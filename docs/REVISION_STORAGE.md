@@ -89,11 +89,15 @@ Retrying publication is a new attempt with a new ID.
 
 Under the volume lock, startup validates the entire active catalog before
 reclaiming any files. It checks each head and selected index, each retained
-manifest and the size and SHA-256 of every referenced source and ZIP file.
-A broken committed reference aborts the open and preserves recovery evidence
-throughout the catalog. Recover from a verified backup when authority or
-committed bytes are lost. The active head alone selects the index, including
-after an uncertain publication.
+manifest and the size and SHA-256 of each retained source. For each ZIP
+revision, the extracted tree and manifest must agree on every file path,
+and the files must be regular files with the recorded sizes and digests.
+Standalone revisions must have no extracted site. This check also applies
+to existing P02 volumes and requires no change to the stored format. A
+broken committed reference or disagreement aborts the open and preserves
+recovery evidence throughout the catalog. Recover from a verified backup
+when authority or committed bytes are lost. The active head alone selects
+the index, including after an uncertain publication.
 
 Once validation passes, startup syncs the directories that hold the observed
 heads and deletion renames before removing unreachable files. It reclaims

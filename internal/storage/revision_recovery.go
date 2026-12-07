@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -221,14 +222,51 @@ func verifyRevisionPayload(dir string, record metadataRecord) error {
 	if err := verifyRevisionFile(filepath.Join(dir, "source"), RevisionFile{Size: record.Size, SHA256: record.revision.SourceSHA256}); err != nil {
 		return err
 	}
-	for sitePath, expected := range record.revision.Files {
-		path, err := revisionSiteFilePath(filepath.Join(dir, "site"), sitePath)
-		if err == nil {
-			err = verifyRevisionFile(path, expected)
-		}
+	siteDir := filepath.Join(dir, "site")
+	if record.Format == FormatZIP {
+		return verifyRevisionSite(siteDir, record.revision.Files)
+	}
+	if _, err := os.Lstat(siteDir); err == nil {
+		return fmt.Errorf("%w: unexpected extracted site for %s revision", ErrCorrupt, record.Format)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func verifyRevisionSite(siteDir string, files map[string]RevisionFile) error {
+	if err := requireRevisionDirectory(siteDir); err != nil {
+		return err
+	}
+	// Walk the extracted tree so a valid-looking manifest cannot hide a file.
+	fileCount := 0
+	err := filepath.WalkDir(siteDir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			return requireRevisionPath(err)
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		relative, err := filepath.Rel(siteDir, path)
+		if err != nil {
+			return err
+		}
+		sitePath := filepath.ToSlash(relative)
+		expected, listed := files[sitePath]
+		if !listed {
+			return fmt.Errorf("%w: extracted site entry %q is absent from the revision manifest", ErrCorrupt, sitePath)
+		}
+		if err := verifyRevisionFile(path, expected); err != nil {
 			return fmt.Errorf("verify site file %s: %w", sitePath, err)
 		}
+		fileCount++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if fileCount != len(files) {
+		return fmt.Errorf("%w: extracted site has %d files, revision manifest lists %d", ErrCorrupt, fileCount, len(files))
 	}
 	return nil
 }
