@@ -70,16 +70,18 @@ type NewArtifact struct {
 type metadataRecord struct {
 	Metadata
 	PayloadID string `json:"payload_id"`
+	revision  *Revision
 }
 
-// Repository stores artifacts beneath data/projects using JSON metadata and
-// opaque payload directory names.
+// Repository stores artifacts using JSON metadata and opaque payload directory names.
 type Repository struct {
 	projectsDir string
 	catalogMu   sync.RWMutex
 	locksMu     sync.Mutex
 	locks       map[string]*artifactLock
 	failpoint   func(string) error
+	volume      *os.File // Set only by OpenV2 and held until Close.
+	closed      bool     // Protected by catalogMu.
 }
 
 type artifactLock struct {
@@ -146,6 +148,10 @@ func ValidateSitePath(sitePath string) error {
 // Create stores a new artifact without replacing an existing project/artifact
 // pair. Metadata is published only after the source payload has been written.
 func (r *Repository) Create(input NewArtifact) (Metadata, error) {
+	if r.volume != nil {
+		revision, err := r.CreateRevision(input)
+		return revision.Metadata, err
+	}
 	if err := ValidateSlug(input.Project); err != nil {
 		return Metadata{}, fmt.Errorf("project: %w", err)
 	}
@@ -238,16 +244,9 @@ func (r *Repository) Get(project, artifact string) (Metadata, []byte, error) {
 	if err != nil {
 		return Metadata{}, nil, err
 	}
-	sourcePath := filepath.Join(r.payloadDir(project, artifact, record.PayloadID), "source")
-	source, err := os.ReadFile(sourcePath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Metadata{}, nil, fmt.Errorf("%w: source payload is missing", ErrCorrupt)
-	}
+	source, err := r.readSourceLocked(project, artifact, record)
 	if err != nil {
-		return Metadata{}, nil, fmt.Errorf("read source payload: %w", err)
-	}
-	if int64(len(source)) != record.Size {
-		return Metadata{}, nil, fmt.Errorf("%w: source size does not match metadata", ErrCorrupt)
+		return Metadata{}, nil, err
 	}
 	return record.Metadata, source, nil
 }
@@ -285,12 +284,15 @@ func (r *Repository) GetPublicRoot(project, artifact string) (Metadata, []byte, 
 	if err != nil {
 		return Metadata{}, nil, err
 	}
-	if record.Format == FormatZIP {
-		contents, err := r.readSiteFileLocked(project, artifact, record, record.EntryPoint)
-		return record.Metadata, contents, err
-	}
-	contents, err := r.readSourceLocked(project, artifact, record)
+	contents, err := r.readPublicRootLocked(project, artifact, record)
 	return record.Metadata, contents, err
+}
+
+func (r *Repository) readPublicRootLocked(project, artifact string, record metadataRecord) ([]byte, error) {
+	if record.Format == FormatZIP {
+		return r.readSiteFileLocked(project, artifact, record, record.EntryPoint)
+	}
+	return r.readSourceLocked(project, artifact, record)
 }
 
 // GetSiteFile returns a regular file from the committed extracted ZIP site.
@@ -319,6 +321,9 @@ func (r *Repository) GetSiteFile(project, artifact, sitePath string) ([]byte, er
 
 func (r *Repository) readSourceLocked(project, artifact string, record metadataRecord) ([]byte, error) {
 	sourcePath := filepath.Join(r.payloadDir(project, artifact, record.PayloadID), "source")
+	if record.revision != nil {
+		return readRevisionFile(sourcePath, RevisionFile{Size: record.Size, SHA256: record.revision.SourceSHA256})
+	}
 	source, err := os.ReadFile(sourcePath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: source payload is missing", ErrCorrupt)
@@ -334,6 +339,20 @@ func (r *Repository) readSourceLocked(project, artifact string, record metadataR
 
 func (r *Repository) readSiteFileLocked(project, artifact string, record metadataRecord, sitePath string) ([]byte, error) {
 	current := filepath.Join(r.payloadDir(project, artifact, record.PayloadID), "site")
+	if record.revision != nil {
+		file, exists := record.revision.Files[sitePath]
+		if !exists {
+			return nil, fmt.Errorf("%w: site file %q", ErrNotFound, sitePath)
+		}
+		parts := strings.Split(sitePath, "/")
+		for _, part := range parts {
+			if err := requireRevisionDirectory(current); err != nil {
+				return nil, err
+			}
+			current = filepath.Join(current, part)
+		}
+		return readRevisionFile(current, file)
+	}
 	parts := strings.Split(sitePath, "/")
 	for i, part := range parts {
 		current = filepath.Join(current, part)
@@ -368,6 +387,9 @@ func (r *Repository) readSiteFileLocked(project, artifact string, record metadat
 func (r *Repository) ListProjects() ([]string, error) {
 	r.catalogMu.Lock()
 	defer r.catalogMu.Unlock()
+	if r.closed {
+		return nil, ErrClosed
+	}
 
 	entries, err := os.ReadDir(r.projectsDir)
 	if err != nil {
@@ -377,6 +399,13 @@ func (r *Repository) ListProjects() ([]string, error) {
 	for _, entry := range entries {
 		if !entry.IsDir() || ValidateSlug(entry.Name()) != nil {
 			continue
+		}
+		if r.volume != nil {
+			if _, err := r.listArtifacts(entry.Name()); errors.Is(err, ErrNotFound) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
 		}
 		projects = append(projects, entry.Name())
 	}
@@ -396,6 +425,9 @@ func (r *Repository) DeleteProject(project, confirmation string) error {
 	}
 	if confirmation != project {
 		return ErrConfirmationMismatch
+	}
+	if r.volume != nil {
+		return ErrRevisionDeletionUnavailable
 	}
 
 	r.catalogMu.Lock()
@@ -447,7 +479,15 @@ func (r *Repository) ListArtifacts(project string) ([]Metadata, error) {
 }
 
 func (r *Repository) listArtifacts(project string) ([]Metadata, error) {
+	if r.closed {
+		return nil, ErrClosed
+	}
 	projectDir := filepath.Join(r.projectsDir, project)
+	if r.volume != nil {
+		if err := inspectRevisionDirectory(projectDir); err != nil {
+			return nil, err
+		}
+	}
 	entries, err := os.ReadDir(projectDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("%w: project %q", ErrNotFound, project)
@@ -470,6 +510,9 @@ func (r *Repository) listArtifacts(project string) ([]Metadata, error) {
 		}
 		artifacts = append(artifacts, record.Metadata)
 	}
+	if r.volume != nil && len(artifacts) == 0 {
+		return nil, fmt.Errorf("%w: project %q", ErrNotFound, project)
+	}
 	sort.Slice(artifacts, func(i, j int) bool {
 		return artifacts[i].Artifact < artifacts[j].Artifact
 	})
@@ -483,6 +526,9 @@ func (r *Repository) DeleteArtifact(project, artifact string) error {
 	}
 	if err := ValidateSlug(artifact); err != nil {
 		return fmt.Errorf("artifact: %w", err)
+	}
+	if r.volume != nil {
+		return ErrRevisionDeletionUnavailable
 	}
 	unlock := r.lockArtifact(project, artifact, true)
 	defer unlock()
@@ -512,6 +558,10 @@ func (r *Repository) DeleteArtifact(project, artifact string) error {
 
 // Replace atomically switches an existing artifact to a complete new payload.
 func (r *Repository) Replace(input NewArtifact) (Metadata, error) {
+	if r.volume != nil {
+		revision, err := r.ReplaceRevision(input)
+		return revision.Metadata, err
+	}
 	if err := ValidateSlug(input.Project); err != nil {
 		return Metadata{}, fmt.Errorf("project: %w", err)
 	}
@@ -575,6 +625,9 @@ func (r *Repository) Replace(input NewArtifact) (Metadata, error) {
 }
 
 func (r *Repository) readRecord(project, artifact string) (metadataRecord, error) {
+	if r.volume != nil {
+		return r.readRevisionRecord(project, artifact, "")
+	}
 	metadataPath := filepath.Join(r.projectsDir, project, artifact, "metadata.json")
 	contents, err := os.ReadFile(metadataPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -587,22 +640,32 @@ func (r *Repository) readRecord(project, artifact string) (metadataRecord, error
 	if err := json.Unmarshal(contents, &record); err != nil {
 		return metadataRecord{}, fmt.Errorf("%w: decode metadata: %v", ErrCorrupt, err)
 	}
-	if record.Project != project || record.Artifact != artifact || !validFormat(record.Format) ||
-		record.Size < 0 || record.CreatedAt.IsZero() || record.ModifiedAt.IsZero() ||
-		record.PublicURL != publicURL(project, artifact) || !validPayloadID(record.PayloadID) {
-		return metadataRecord{}, fmt.Errorf("%w: invalid fields for %s/%s", ErrCorrupt, project, artifact)
-	}
-	if record.Format == FormatZIP {
-		if ValidateSitePath(record.EntryPoint) != nil {
-			return metadataRecord{}, fmt.Errorf("%w: invalid site entry point for %s/%s", ErrCorrupt, project, artifact)
-		}
-	} else if record.EntryPoint != "" {
-		return metadataRecord{}, fmt.Errorf("%w: unexpected site entry point for %s/%s", ErrCorrupt, project, artifact)
+	if err := validateRecord(project, artifact, record); err != nil {
+		return metadataRecord{}, err
 	}
 	return record, nil
 }
 
+func validateRecord(project, artifact string, record metadataRecord) error {
+	if record.Project != project || record.Artifact != artifact || !validFormat(record.Format) ||
+		record.Size < 0 || record.CreatedAt.IsZero() || record.ModifiedAt.IsZero() ||
+		record.PublicURL != publicURL(project, artifact) || !validPayloadID(record.PayloadID) {
+		return fmt.Errorf("%w: invalid fields for %s/%s", ErrCorrupt, project, artifact)
+	}
+	if record.Format == FormatZIP {
+		if ValidateSitePath(record.EntryPoint) != nil {
+			return fmt.Errorf("%w: invalid site entry point for %s/%s", ErrCorrupt, project, artifact)
+		}
+	} else if record.EntryPoint != "" {
+		return fmt.Errorf("%w: unexpected site entry point for %s/%s", ErrCorrupt, project, artifact)
+	}
+	return nil
+}
+
 func (r *Repository) payloadDir(project, artifact, payloadID string) string {
+	if r.volume != nil {
+		return filepath.Join(r.projectsDir, project, artifact, revisionsDirectory, payloadID)
+	}
 	return filepath.Join(r.projectsDir, project, artifact, "payloads", payloadID)
 }
 
