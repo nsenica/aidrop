@@ -164,12 +164,7 @@ func TestV2PublicationHistoryAcrossReopen(t *testing.T) {
 		if err != nil || !bytes.Equal(root, expectedRoot) {
 			t.Fatalf("latest public root adapter = %q, %v", root, err)
 		}
-		if err := r.DeleteArtifact("alpha", artifact); !errors.Is(err, ErrRevisionDeletionUnavailable) {
-			t.Fatalf("v2 artifact deletion = %v", err)
-		}
-	}
-	if err := r.DeleteProject("alpha", "alpha"); !errors.Is(err, ErrRevisionDeletionUnavailable) {
-		t.Fatalf("v2 project deletion = %v", err)
+		assertPayloadCount(t, filepath.Join(r.projectsDir, "alpha", artifact, "indexes"), 1)
 	}
 }
 
@@ -255,7 +250,10 @@ func TestV2ReadsRequireCommittedMembershipAndManifest(t *testing.T) {
 }
 
 func TestV2DefinitePublicationFailures(t *testing.T) {
-	for _, point := range []string{failBeforeRevisionStage, failAfterRevisionStage, failBeforeRevisionIndex, failAfterRevisionIndex, failBeforeRevisionHead} {
+	for _, point := range []string{
+		failBeforeRevisionStage, failRevisionSourceWrite, failAfterRevisionStage, failBeforeRevisionIndex,
+		failRevisionIndexWrite, failAfterRevisionIndex, failRevisionHeadWrite, failBeforeRevisionHead,
+	} {
 		t.Run(point, func(t *testing.T) {
 			dir := t.TempDir()
 			r := openTestV2(t, dir)
@@ -351,19 +349,18 @@ func TestV2UncertainPublicationReconcilesThroughHead(t *testing.T) {
 					t.Fatalf("uncertain publication = %+v, %v", uncertain, err)
 				}
 				id := uncertain.OperationID
+				artifactDir := filepath.Join(r.projectsDir, "alpha", "site")
+				body, err := os.ReadFile(filepath.Join(artifactDir, "revisions", id, "source"))
+				if err != nil || !bytes.Equal(body, input.Source) {
+					t.Fatalf("uncertain candidate lost before reconciliation: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(artifactDir, "indexes", id+".json")); err != nil {
+					t.Fatalf("uncertain index lost before reconciliation: %v", err)
+				}
 				closeTestV2(t, r)
 				r = openTestV2(t, dir)
 				if !create {
 					checkStoredRevision(t, r, first, older)
-				}
-				artifactDir := filepath.Join(r.projectsDir, "alpha", "site")
-				candidate := filepath.Join(artifactDir, "revisions", id, "source")
-				body, err := os.ReadFile(candidate)
-				if err != nil || !bytes.Equal(body, input.Source) {
-					t.Fatalf("uncertain candidate bytes lost: %v", err)
-				}
-				if _, err := os.Stat(filepath.Join(artifactDir, "indexes", id+".json")); err != nil {
-					t.Fatalf("uncertain index lost: %v", err)
 				}
 				record, _, err := r.GetRevision("alpha", "site", id)
 				if point == failRevisionHeadSync {
@@ -375,9 +372,9 @@ func TestV2UncertainPublicationReconcilesThroughHead(t *testing.T) {
 					if !errors.Is(err, ErrNotFound) {
 						t.Fatalf("unreferenced candidate is readable: %v", err)
 					}
-					if _, err := os.Stat(filepath.Join(artifactDir, ".head-"+id)); err != nil {
-						t.Fatalf("uncertain staged head lost: %v", err)
-					}
+					assertRevisionPathAbsent(t, filepath.Join(artifactDir, ".head-"+id))
+					assertRevisionPathAbsent(t, filepath.Join(artifactDir, "revisions", id))
+					assertRevisionPathAbsent(t, filepath.Join(artifactDir, "indexes", id+".json"))
 					// A later successful publication must never adopt this candidate.
 					if _, err := publishOn(r, input, create); err != nil {
 						t.Fatal(err)
@@ -560,18 +557,11 @@ func TestV2InterruptedPublicationBeforeHead(t *testing.T) {
 	}
 	artifactDir := filepath.Join(r.projectsDir, "alpha", "report")
 	staged, err := filepath.Glob(filepath.Join(artifactDir, ".head-*"))
-	if err != nil || len(staged) != 1 {
+	if err != nil || len(staged) != 0 {
 		t.Fatalf("interrupted head staging = %v, %v", staged, err)
 	}
-	var candidate revisionHead
-	if err := readRevisionJSON(staged[0], &candidate); err != nil {
-		t.Fatal(err)
-	}
-	assertPayloadCount(t, filepath.Join(artifactDir, "revisions"), 2)
-	assertPayloadCount(t, filepath.Join(artifactDir, "indexes"), 2)
-	if _, _, err := r.GetRevision("alpha", "report", candidate.Latest); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("interrupted revision is readable: %v", err)
-	}
+	assertPayloadCount(t, filepath.Join(artifactDir, "revisions"), 1)
+	assertPayloadCount(t, filepath.Join(artifactDir, "indexes"), 1)
 }
 
 func TestV2InterruptedPublicationProbe(t *testing.T) {
@@ -580,14 +570,39 @@ func TestV2InterruptedPublicationProbe(t *testing.T) {
 		t.Skip("subprocess only")
 	}
 	r := openTestV2(t, dir)
-	r.failpoint = func(point string) error {
-		if point == failBeforeRevisionHead {
+	point := failBeforeRevisionHead
+	publish := r.ReplaceRevision
+	if os.Getenv("AIDROP_TEST_V2_INTERRUPTED_CREATE") == "1" {
+		point = failAfterRevisionIndex
+		publish = r.CreateRevision
+	}
+	r.failpoint = func(at string) error {
+		if at == point {
 			os.Exit(77)
 		}
 		return nil
 	}
-	_, err := r.ReplaceRevision(NewArtifact{Project: "alpha", Artifact: "report", Format: FormatHTML, Source: []byte("staged source")})
+	_, err := publish(NewArtifact{Project: "alpha", Artifact: "report", Format: FormatHTML, Source: []byte("staged source")})
 	t.Fatalf("interrupted publisher returned: %v", err)
+}
+
+func TestV2InterruptedFirstPublicationAfterIndex(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestV2InterruptedPublicationProbe$")
+	cmd.Env = append(os.Environ(), "AIDROP_TEST_V2_INTERRUPTED_VOLUME="+dir, "AIDROP_TEST_V2_INTERRUPTED_CREATE=1")
+	output, err := cmd.CombinedOutput()
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 77 {
+		t.Fatalf("first publication did not exit after staging the index: %v\n%s", err, output)
+	}
+	r := openTestV2(t, dir)
+	artifactDir := filepath.Join(r.projectsDir, "alpha", "report")
+	assertPayloadCount(t, filepath.Join(artifactDir, "revisions"), 0)
+	assertPayloadCount(t, filepath.Join(artifactDir, "indexes"), 0)
+	assertPayloadCount(t, artifactDir, 2) // Empty revision and index directories.
+	input := NewArtifact{Project: "alpha", Artifact: "report", Format: FormatHTML, Source: []byte("first committed source")}
+	created := publishTestRevision(t, r, input, false)
+	checkStoredRevision(t, r, created, input)
 }
 
 func TestV2CloseWaitsForPublication(t *testing.T) {

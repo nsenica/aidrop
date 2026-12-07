@@ -1,11 +1,9 @@
 # Revision storage development contract
 
-AID-26.2 implements the publication transaction on fresh v2 volumes via
-`storage.OpenV2`. The service still opens legacy storage under
-`<data-dir>/projects`. AID-26.3 owns complete recovery and deletion,
-AID-26.4 owns offline migration, and AID-26.5 owns public revision URLs
-and revision identity in REST and MCP. The storage API reports v2 deletion
-as unavailable until that transaction is implemented.
+`storage.OpenV2` implements publication, recovery and deletion on disposable
+v2 volumes. The service opens legacy storage under `<data-dir>/projects`
+pending offline migration in AID-26.4. AID-26.5 owns public revision URLs
+and revision identity in REST and MCP.
 
 ## Namespace and ownership
 
@@ -23,6 +21,9 @@ v2/projects/<project>/<artifact>/
     .head-<revision-id>                    (staged head, if present)
 ```
 
+Deleted namespaces move to a sibling `.delete-<operation-id>` directory
+inside `projects/` for a project or inside the project for an artifact.
+
 The repository takes a nonblocking exclusive advisory lock on the stable
 `v2` directory before opening and validating the catalog. A second opener
 gets `ErrVolumeInUse`. Keep the namespace and its directory inode in place
@@ -38,16 +39,20 @@ publish to distinct artifacts concurrently.
    absent head permits creation. Replacement keeps the artifact ID and
    creation time and advances the modification time. Each attempt allocates
    a fresh revision ID, even when the source bytes are identical.
-2. Write and sync the exact upload, the extracted ZIP files and directories,
+2. For the first publication, write and sync the staged head and sync its
+   containing directory before writing the candidate payload or index. The
+   staged name identifies the candidate if a process exits before switching
+   the head.
+3. Write and sync the exact upload, the extracted ZIP files and directories,
    and an immutable manifest. The manifest contains the publication metadata,
    artifact and revision IDs, source SHA-256, and the normalized served ZIP
    file paths with size and SHA-256. The original archive preserves its
    central-directory metadata and is returned byte for byte as the source.
-3. Write and sync a new immutable index with the full ordered membership.
+4. Write and sync a new immutable index with the full ordered membership.
    The new revision ID also names this index generation. Sync the revision
    and index directory entries and the ancestor links into the catalog.
-4. Write and sync a temporary head. Rename it over `head.json`, then sync
-   the containing directory before returning success.
+5. For a replacement, write and sync the staged head. Rename the staged head
+   to `head.json`, then sync the containing directory before returning success.
 
 The small head identifies the artifact and latest revision, which selects the
 sole authoritative index. An ID in an old index, a directory name, or a staged
@@ -61,32 +66,86 @@ Latest storage adapters retain the legacy metadata and byte return types.
 at success so a concurrent write cannot change the result being reported.
 
 Reads copy the bytes before releasing their locks and returning to the caller.
-REST/MCP serialize their results after storage returns. Public history is the
-intended contract for later serving, and every committed revision remains
-readable until explicit artifact deletion. Revision URLs and `noindex` do not
-provide privacy. Decide whether an upload can remain publicly readable before
-publishing it.
+REST/MCP serialize their results after storage returns. The planned public
+revision routes expose retained history until explicit deletion. Anyone with
+a revision URL can read it regardless of `noindex`. Decide whether an upload
+can remain publicly readable before publishing it.
 
 ## Failure and recovery boundaries
 
 Before the head rename is attempted, the old head remains authoritative.
 Cleanup is best-effort and targets only this attempt's new files. A failed
-create can leave empty scaffold directories, which have no catalog visibility.
+create can leave staging evidence or empty directories with no catalog visibility.
 A head rename error or a directory sync error after rename returns
 `UncertainPublicationError`. Its operation ID is the proposed revision ID.
-Keep the candidate revision, index and any remaining staged head for
+The transaction keeps the candidate revision, index and any remaining staged head for
 reconciliation. Check that ID against the authoritative index, including after
 reopen when durability was uncertain. A visible head can select the complete
 candidate after a rename even if the caller received an error at the final sync.
 Retrying publication is a new attempt with a new ID.
 
-P02 startup validates heads and their selected indexes without reclaiming
-files. P03 must validate every referenced manifest and payload before
-classifying any staged files or indexes as reclaimable. Preserve evidence
-when references are missing or corrupt. Every revision reachable from the
-current index is committed, including revisions older than the latest.
-AID-26.3 also owns tombstones, durable deletion and removal of the review
-snapshot with the rest of the artifact.
+Under the volume lock, startup validates the entire active catalog before
+reclaiming any files. It checks each head and selected index, each retained
+manifest and the size and SHA-256 of every referenced source and ZIP file.
+A broken committed reference aborts the open and preserves recovery evidence
+throughout the catalog. Recover from a verified backup when authority or
+committed bytes are lost. The active head alone selects the index, including
+after an uncertain publication.
+
+Once validation passes, startup syncs the directories that hold the observed
+heads and deletion renames before removing unreachable files. It reclaims
+generated staged heads, unreferenced revision directories, obsolete generated
+indexes and deletion tombstones. An artifact with no head qualifies for
+reclamation only if its candidate state can be accounted for by matching
+staged-head names. Candidate directories are synced before their staging
+evidence is removed. An older interrupted P02 create that left a payload or
+index without this evidence is ambiguous. Startup reports corruption and
+preserves the files for operator inspection.
+
+## Explicit deletion and reconciliation
+
+Artifact deletion takes the artifact write lock. Project deletion requires
+exact slug confirmation and takes the catalog lock exclusively. The
+operation renames the entire directory within its parent, removing all
+revision, review and ancillary files inside it from the active namespace at
+once. It confirms deletion after syncing the parent. Physical removal and its
+follow-up sync are best-effort. If cleanup fails, the app logs the failure and
+startup can retry from the hidden namespace. Confirmed deletes stay outside
+the catalog throughout cleanup. A request that had already copied its bytes
+can still finish after a delete.
+
+A rename or commit sync error returns `UncertainDeletionError` with the
+requested scope, operation ID and, for an artifact, its original artifact ID.
+The v2 REST adapter reports HTTP 500 with code `deletion_uncertain`. MCP
+returns the same code in a tool error. Both include `operation_id` and `artifact_id`
+for artifact deletion. The renamed bytes, if visible, are left intact until a
+successful durability sync. The operation ID identifies a possible tombstone
+in the target's parent while it exists.
+
+Reconcile after a successful reopen with mutations to the target paused.
+Use `ListRevisionIDs` and `GetRevisionMetadata` to check active membership
+and identity. If the original identity is still active, the deletion can
+be retried while the target remains quiescent. If the original is absent
+or the slug points at a new artifact ID, the original is unavailable. A
+project has no persistent ID. When a project slug may already have been
+reused, check the original artifact IDs against the current catalog before
+choosing whether to issue another project deletion. This process establishes
+present storage state. Operation IDs serve as diagnostic identifiers until
+the corresponding tombstones are reclaimed.
+
+All feedback state for an artifact, including snapshots, caches, event
+streams and retry records, must live beneath its artifact directory. Future
+feedback operations must check the expected artifact identity and committed
+revision membership while holding the existing catalog and artifact locks,
+before reading or mutating state. Replies, retries, cursors and cached
+results referring to old identities must become unavailable after deletion,
+even when the slugs are reused. AID-26.6 and AID-26.7 own those live
+contracts and comment-level moderation.
+
+Deletion covers active serving storage. Backups, external caches, downloaded
+files and other copies follow their own retention policies. Restoring a
+pre-delete backup can restore the deleted bytes. Directory removal also
+provides no physical erasure guarantee.
 
 ## Growth and measured costs
 
@@ -97,11 +156,10 @@ index before it can commit. Disk pressure leaves existing history in place.
 
 Each index read or rewrite processes the full list of retained revisions.
 The serialized index uses 67 bytes of fixed overhead plus 35 bytes per
-revision. Keeping every generation during P02 adds quadratic temporary
-metadata growth. Ten thousand generations for a single artifact contain
-about 1.75 GB of index JSON before filesystem overhead. AID-26.3 can reclaim
-obsolete index generations after validating the live authority, while
-preserving every committed payload.
+revision. Index generations accumulate between successful recovery runs.
+Ten thousand generations for a single artifact contain about 1.75 GB of
+index JSON before filesystem overhead. Startup reclaims obsolete generations
+after validation while preserving every committed payload.
 
 Measured on Linux/amd64, Go 1.27.1, Intel i5-8500T on a tmpfs test directory.
 Times are ranges from three runs. Decode uses an in-memory JSON buffer and

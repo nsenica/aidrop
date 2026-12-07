@@ -14,6 +14,7 @@ import (
 
 const (
 	revisionHeadName     = "head.json"
+	revisionStagePrefix  = ".head-"
 	revisionManifestName = "revision.json"
 	revisionsDirectory   = "revisions"
 	revisionIndexesDir   = "indexes"
@@ -21,19 +22,22 @@ const (
 
 const (
 	failBeforeRevisionStage = "before-revision-stage"
+	failRevisionSourceWrite = "revision-source-write"
 	failAfterRevisionStage  = "after-revision-stage"
 	failBeforeRevisionIndex = "before-revision-index"
+	failRevisionIndexWrite  = "revision-index-write"
 	failAfterRevisionIndex  = "after-revision-index"
+	failRevisionHeadWrite   = "revision-head-write"
+	failInitialStageSync    = "initial-stage-sync"
 	failBeforeRevisionHead  = "before-revision-head"
 	failRevisionHeadRename  = "revision-head-rename"
 	failRevisionHeadSync    = "revision-head-sync"
 )
 
 var (
-	ErrVolumeInUse                 = errors.New("v2 volume already has a writer")
-	ErrClosed                      = errors.New("repository is closed")
-	ErrRevisionStorageUnavailable  = errors.New("repository does not use v2 revision storage")
-	ErrRevisionDeletionUnavailable = errors.New("v2 deletion is unavailable")
+	ErrVolumeInUse                = errors.New("v2 volume already has a writer")
+	ErrClosed                     = errors.New("repository is closed")
+	ErrRevisionStorageUnavailable = errors.New("repository does not use v2 revision storage")
 )
 
 // Revision describes a committed publication. Files are keyed by normalized ZIP site path.
@@ -76,8 +80,12 @@ type revisionIndex struct {
 }
 
 // OpenV2 prepares v2 storage under an existing local volume directory. The
-// service uses Open until recovery and migration qualify this storage.
+// service uses Open until migration qualifies this storage.
 func OpenV2(dataDir string) (*Repository, error) {
+	return openV2(dataDir, nil)
+}
+
+func openV2(dataDir string, failpoint func(string) error) (*Repository, error) {
 	if dataDir == "" {
 		return nil, errors.New("data directory must not be empty")
 	}
@@ -97,6 +105,7 @@ func OpenV2(dataDir string) (*Repository, error) {
 	r := &Repository{
 		projectsDir: filepath.Join(root, "projects"),
 		locks:       make(map[string]*artifactLock),
+		failpoint:   failpoint,
 		volume:      volume,
 	}
 	if err := r.openRevisionCatalog(dataDir); err != nil {
@@ -117,7 +126,7 @@ func (r *Repository) openRevisionCatalog(dataDir string) error {
 	if err := syncDirectory(dataDir); err != nil {
 		return err
 	}
-	return r.validateRevisionCatalog()
+	return r.recoverRevisions()
 }
 
 // Close waits for in-flight storage calls and releases v2 volume ownership.
@@ -226,7 +235,7 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	id := revision.RevisionID
 	revisionDir := filepath.Join(revisionsDir, id)
 	indexPath := filepath.Join(indexesDir, id+".json")
-	headTemp := filepath.Join(artifactDir, ".head-"+id)
+	headTemp := filepath.Join(artifactDir, revisionStagePrefix+id)
 	for _, path := range []string{indexPath, headTemp} {
 		if _, err := os.Lstat(path); err == nil {
 			return fmt.Errorf("publication path already exists: %w", fs.ErrExist)
@@ -237,6 +246,17 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	if err := r.injectFailure(failBeforeRevisionStage); err != nil {
 		return err
 	}
+	initial := len(index.IDs) == 1
+	if initial {
+		// The staged head distinguishes an interrupted first publish from a
+		// missing committed head. Make the evidence durable before any payload.
+		if err := r.stageRevisionHead(headTemp, head); err != nil {
+			return err
+		}
+		if err := r.syncRevisionDirectory(artifactDir, failInitialStageSync); err != nil {
+			return fmt.Errorf("sync initial publication stage: %w", err)
+		}
+	}
 	if err := os.Mkdir(revisionDir, 0o750); err != nil {
 		return fmt.Errorf("stage revision directory: %w", err)
 	}
@@ -244,11 +264,18 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	defer func() {
 		// Once the head rename is attempted, only reconciliation may decide what is unreachable.
 		if !headRenameAttempted {
-			_ = os.Remove(headTemp)
+			// A headless artifact needs this evidence until candidate
+			// removal is durable. Startup removes it after cleanup.
+			if !initial {
+				_ = os.Remove(headTemp)
+			}
 			_ = os.Remove(indexPath)
 			_ = os.RemoveAll(revisionDir)
 		}
 	}()
+	if err := r.injectFailure(failRevisionSourceWrite); err != nil {
+		return fmt.Errorf("stage revision source: %w", err)
+	}
 	if err := writeSyncedFile(filepath.Join(revisionDir, "source"), input.Source, 0o640); err != nil {
 		return fmt.Errorf("stage revision source: %w", err)
 	}
@@ -270,6 +297,9 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	if err := r.injectFailure(failBeforeRevisionIndex); err != nil {
 		return err
 	}
+	if err := r.injectFailure(failRevisionIndexWrite); err != nil {
+		return fmt.Errorf("stage revision index: %w", err)
+	}
 	if err := writeRevisionJSON(indexPath, index); err != nil {
 		return fmt.Errorf("stage revision index: %w", err)
 	}
@@ -281,8 +311,10 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	if err := r.injectFailure(failAfterRevisionIndex); err != nil {
 		return err
 	}
-	if err := writeRevisionJSON(headTemp, head); err != nil {
-		return fmt.Errorf("stage revision head: %w", err)
+	if !initial {
+		if err := r.stageRevisionHead(headTemp, head); err != nil {
+			return err
+		}
 	}
 	if err := r.injectFailure(failBeforeRevisionHead); err != nil {
 		return err
@@ -298,16 +330,31 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 			Project: input.Project, Artifact: input.Artifact, OperationID: id, Err: fmt.Errorf("replace revision head: %w", err),
 		}
 	}
-	err = r.injectFailure(failRevisionHeadSync)
-	if err == nil {
-		err = syncDirectory(artifactDir)
-	}
+	err = r.syncRevisionDirectory(artifactDir, failRevisionHeadSync)
 	if err != nil {
 		return &UncertainPublicationError{
 			Project: input.Project, Artifact: input.Artifact, OperationID: id, Err: fmt.Errorf("sync revision head: %w", err),
 		}
 	}
 	return nil
+}
+
+func (r *Repository) stageRevisionHead(path string, head revisionHead) error {
+	err := r.injectFailure(failRevisionHeadWrite)
+	if err == nil {
+		err = writeRevisionJSON(path, head)
+	}
+	if err != nil {
+		return fmt.Errorf("stage revision head: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) syncRevisionDirectory(path, failpoint string) error {
+	if err := r.injectFailure(failpoint); err != nil {
+		return err
+	}
+	return syncDirectory(path)
 }
 
 func writeRevisionJSON(path string, value any) error {

@@ -704,7 +704,10 @@ func isHTMLPath(sitePath string) bool {
 }
 
 func writeStorageError(w http.ResponseWriter, err error) {
+	var deletion *storage.UncertainDeletionError
 	switch {
+	case errors.As(err, &deletion):
+		writeJSON(w, http.StatusInternalServerError, deletionUncertainty(deletion))
 	case errors.Is(err, storage.ErrInvalidSlug):
 		writeError(w, http.StatusBadRequest, "invalid_slug", "project and artifact slugs must be lowercase kebab-case")
 	case errors.Is(err, storage.ErrInvalidFormat):
@@ -721,6 +724,22 @@ func writeStorageError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not_found", "artifact not found")
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+	}
+}
+
+type deletionUncertaintyResponse struct {
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	OperationID string `json:"operation_id"`
+	ArtifactID  string `json:"artifact_id,omitempty"`
+}
+
+func deletionUncertainty(err *storage.UncertainDeletionError) deletionUncertaintyResponse {
+	return deletionUncertaintyResponse{
+		Code:        "deletion_uncertain",
+		Message:     "Deletion could not be confirmed. Verify the target before retrying.",
+		OperationID: err.OperationID,
+		ArtifactID:  err.ArtifactID,
 	}
 }
 

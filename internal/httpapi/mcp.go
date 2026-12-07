@@ -303,6 +303,10 @@ func mcpHandoffError(code, message string, handoff map[string]any) *mcp.CallTool
 
 func mcpErrorResult(code, message string, handoff map[string]any) *mcp.CallToolResult {
 	errorValue := map[string]any{"code": code, "message": message}
+	return mcpStructuredError(message, errorValue, handoff)
+}
+
+func mcpStructuredError(message string, errorValue any, handoff map[string]any) *mcp.CallToolResult {
 	structured := map[string]any{"ok": false, "error": errorValue}
 	if handoff != nil {
 		structured["rest_handoff"] = handoff
@@ -315,7 +319,11 @@ func mcpErrorResult(code, message string, handoff map[string]any) *mcp.CallToolR
 }
 
 func toolStorageError(err error) *mcp.CallToolResult {
+	var deletion *storage.UncertainDeletionError
 	switch {
+	case errors.As(err, &deletion):
+		response := deletionUncertainty(deletion)
+		return mcpStructuredError(response.Message, response, nil)
 	case errors.Is(err, storage.ErrInvalidSlug):
 		return toolError("invalid_slug", "Project and artifact slugs must be lowercase kebab-case.")
 	case errors.Is(err, storage.ErrInvalidSitePath):

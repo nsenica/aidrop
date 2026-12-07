@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // ListRevisionIDs returns committed revision IDs in publication order.
@@ -103,7 +104,7 @@ func (r *Repository) lockPinnedRevision(project, artifact, revisionID string) (f
 	if err := validateRevisionSlugs(project, artifact); err != nil {
 		return nil, err
 	}
-	if !validPayloadID(revisionID) {
+	if !validRevisionStorageID(revisionID) {
 		return nil, ErrNotFound
 	}
 	return r.lockArtifact(project, artifact, false), nil
@@ -152,7 +153,7 @@ func (r *Repository) readRevisionIndex(project, artifact string) (revisionHead, 
 		}
 		return revisionHead{}, revisionIndex{}, err
 	}
-	if !validPayloadID(head.ArtifactID) || !validPayloadID(head.Latest) {
+	if !validRevisionStorageID(head.ArtifactID) || !validRevisionStorageID(head.Latest) {
 		return revisionHead{}, revisionIndex{}, fmt.Errorf("%w: invalid revision head", ErrCorrupt)
 	}
 	indexDir := filepath.Join(artifactDir, revisionIndexesDir)
@@ -175,7 +176,7 @@ func validateRevisionIndex(head revisionHead, index revisionIndex) error {
 	}
 	seen := make(map[string]struct{}, len(index.IDs))
 	for _, id := range index.IDs {
-		if !validPayloadID(id) {
+		if !validRevisionStorageID(id) {
 			return fmt.Errorf("%w: invalid revision ID in index", ErrCorrupt)
 		}
 		if _, exists := seen[id]; exists {
@@ -184,6 +185,10 @@ func validateRevisionIndex(head revisionHead, index revisionIndex) error {
 		seen[id] = struct{}{}
 	}
 	return nil
+}
+
+func validRevisionStorageID(id string) bool {
+	return validPayloadID(id) && id == strings.ToLower(id)
 }
 
 // readRevisionManifest is called only after the caller has established membership.
@@ -220,35 +225,14 @@ func (r *Repository) readRevisionManifest(project, artifact string, head revisio
 	return record, nil
 }
 
-// Startup checks the active authority without reclaiming any bytes. P03 extends
-// this pass to validate every revision and identify what can be safely reclaimed.
-func (r *Repository) validateRevisionCatalog() error {
-	projects, err := os.ReadDir(r.projectsDir)
-	if err != nil {
-		return err
+func revisionSiteFilePath(siteDir, sitePath string) (string, error) {
+	for _, part := range strings.Split(sitePath, "/") {
+		if err := requireRevisionDirectory(siteDir); err != nil {
+			return "", err
+		}
+		siteDir = filepath.Join(siteDir, part)
 	}
-	for _, project := range projects {
-		if ValidateSlug(project.Name()) != nil {
-			continue
-		}
-		dir := filepath.Join(r.projectsDir, project.Name())
-		if err := requireRevisionDirectory(dir); err != nil {
-			return err
-		}
-		artifacts, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		for _, artifact := range artifacts {
-			if ValidateSlug(artifact.Name()) != nil {
-				continue
-			}
-			if _, _, err := r.readRevisionIndex(project.Name(), artifact.Name()); err != nil && !errors.Is(err, ErrNotFound) {
-				return fmt.Errorf("validate %s/%s: %w", project.Name(), artifact.Name(), err)
-			}
-		}
-	}
-	return nil
+	return siteDir, nil
 }
 
 func requireRevisionPath(err error) error {
@@ -288,6 +272,13 @@ func readRevisionJSON(path string, value any) error {
 }
 
 func readRegularRevisionFile(path string) ([]byte, error) {
+	if _, err := inspectRegularRevisionFile(path); err != nil {
+		return nil, err
+	}
+	return os.ReadFile(path)
+}
+
+func inspectRegularRevisionFile(path string) (fs.FileInfo, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -295,7 +286,7 @@ func readRegularRevisionFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s is not a regular file", ErrCorrupt, filepath.Base(path))
 	}
-	return os.ReadFile(path)
+	return info, nil
 }
 
 func readRevisionFile(path string, expected RevisionFile) ([]byte, error) {

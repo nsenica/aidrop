@@ -344,14 +344,11 @@ func (r *Repository) readSiteFileLocked(project, artifact string, record metadat
 		if !exists {
 			return nil, fmt.Errorf("%w: site file %q", ErrNotFound, sitePath)
 		}
-		parts := strings.Split(sitePath, "/")
-		for _, part := range parts {
-			if err := requireRevisionDirectory(current); err != nil {
-				return nil, err
-			}
-			current = filepath.Join(current, part)
+		path, err := revisionSiteFilePath(current, sitePath)
+		if err != nil {
+			return nil, err
 		}
-		return readRevisionFile(current, file)
+		return readRevisionFile(path, file)
 	}
 	parts := strings.Split(sitePath, "/")
 	for i, part := range parts {
@@ -426,14 +423,19 @@ func (r *Repository) DeleteProject(project, confirmation string) error {
 	if confirmation != project {
 		return ErrConfirmationMismatch
 	}
-	if r.volume != nil {
-		return ErrRevisionDeletionUnavailable
-	}
-
 	r.catalogMu.Lock()
 	defer r.catalogMu.Unlock()
 
 	projectDir := filepath.Join(r.projectsDir, project)
+	if r.volume != nil {
+		if r.closed {
+			return ErrClosed
+		}
+		if err := inspectRevisionDirectory(projectDir); err != nil {
+			return err
+		}
+		return r.deleteRevisionNamespace(projectDir, project, "", "")
+	}
 	info, err := os.Lstat(projectDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("%w: project %q", ErrNotFound, project)
@@ -527,17 +529,21 @@ func (r *Repository) DeleteArtifact(project, artifact string) error {
 	if err := ValidateSlug(artifact); err != nil {
 		return fmt.Errorf("artifact: %w", err)
 	}
-	if r.volume != nil {
-		return ErrRevisionDeletionUnavailable
-	}
 	unlock := r.lockArtifact(project, artifact, true)
 	defer unlock()
 
+	projectDir := filepath.Join(r.projectsDir, project)
+	artifactDir := filepath.Join(projectDir, artifact)
+	if r.volume != nil {
+		head, _, err := r.readRevisionIndex(project, artifact)
+		if err != nil {
+			return err
+		}
+		return r.deleteRevisionNamespace(artifactDir, project, artifact, head.ArtifactID)
+	}
 	if _, err := r.readRecord(project, artifact); err != nil {
 		return err
 	}
-	projectDir := filepath.Join(r.projectsDir, project)
-	artifactDir := filepath.Join(projectDir, artifact)
 	tombstoneID, err := newPayloadID()
 	if err != nil {
 		return fmt.Errorf("create deletion identifier: %w", err)

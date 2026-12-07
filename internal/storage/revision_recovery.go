@@ -1,0 +1,224 @@
+package storage
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const failRecoveryAuthoritySync = "revision-recovery-authority-sync"
+
+type revisionCleanupBatch struct {
+	dir   string
+	names []string
+}
+
+type revisionRecovery struct {
+	authority string
+	cleanup   []revisionCleanupBatch
+}
+
+// Startup holds exclusive volume ownership. Validate the entire active
+// catalog before making any change to staged, obsolete, or deleted state.
+func (r *Repository) recoverRevisions() error {
+	projects, err := os.ReadDir(r.projectsDir)
+	if err != nil {
+		return err
+	}
+	var plan []revisionRecovery
+	plan = appendDeletionRecovery(plan, r.projectsDir, projects)
+	for _, project := range projects {
+		if ValidateSlug(project.Name()) != nil {
+			continue
+		}
+		projectDir := filepath.Join(r.projectsDir, project.Name())
+		if err := requireRevisionDirectory(projectDir); err != nil {
+			return err
+		}
+		artifacts, err := os.ReadDir(projectDir)
+		if err != nil {
+			return err
+		}
+		plan = appendDeletionRecovery(plan, projectDir, artifacts)
+		for _, artifact := range artifacts {
+			if ValidateSlug(artifact.Name()) != nil {
+				continue
+			}
+			recovery, err := r.planRevisionRecovery(project.Name(), artifact.Name())
+			if err != nil {
+				return fmt.Errorf("validate %s/%s: %w", project.Name(), artifact.Name(), err)
+			}
+			plan = append(plan, recovery)
+		}
+	}
+
+	// A process restart can observe a rename whose directory sync failed.
+	// Settle the observed name before deleting anything the prior name needed.
+	for _, recovery := range plan {
+		if err := r.syncRevisionDirectory(recovery.authority, failRecoveryAuthoritySync); err != nil {
+			return fmt.Errorf("sync recovered authority %s: %w", recovery.authority, err)
+		}
+	}
+	for _, recovery := range plan {
+		for _, batch := range recovery.cleanup {
+			if err := r.reclaimRevisionPaths(batch.dir, batch.names); err != nil {
+				slog.Warn("revision recovery cleanup incomplete", "error", err)
+				break // In particular, keep the staged-head evidence for a headless artifact.
+			}
+		}
+	}
+	return nil
+}
+
+func appendDeletionRecovery(plan []revisionRecovery, dir string, entries []os.DirEntry) []revisionRecovery {
+	batch := revisionCleanupBatch{dir: dir}
+	for _, entry := range entries {
+		if id, ok := strings.CutPrefix(entry.Name(), deletionPrefix); ok && validRevisionStorageID(id) && entry.IsDir() {
+			batch.names = append(batch.names, entry.Name())
+		}
+	}
+	if len(batch.names) != 0 {
+		plan = append(plan, revisionRecovery{authority: dir, cleanup: []revisionCleanupBatch{batch}})
+	}
+	return plan
+}
+
+func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRecovery, error) {
+	dir := filepath.Join(r.projectsDir, project, artifact)
+	recovery := revisionRecovery{authority: dir}
+	if err := requireRevisionDirectory(dir); err != nil {
+		return recovery, err
+	}
+	head, index, err := r.readRevisionIndex(project, artifact)
+	headless := errors.Is(err, ErrNotFound)
+	if err != nil && !headless {
+		return recovery, err
+	}
+	retained := make(map[string]bool, len(index.IDs))
+	for _, id := range index.IDs {
+		record, err := r.readRevisionManifest(project, artifact, head, id)
+		if err == nil {
+			err = verifyRevisionPayload(r.payloadDir(project, artifact, id), record)
+		}
+		if err != nil {
+			return recovery, fmt.Errorf("validate revision %s: %w", id, err)
+		}
+		retained[id] = true
+	}
+
+	staged := make(map[string]bool)
+	stagedHeads := revisionCleanupBatch{dir: dir}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return recovery, err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if id, ok := strings.CutPrefix(name, revisionStagePrefix); ok && validRevisionStorageID(id) && entry.Type().IsRegular() {
+			staged[id] = true
+			stagedHeads.names = append(stagedHeads.names, name)
+		} else if headless && !(entry.IsDir() && (name == revisionsDirectory || name == revisionIndexesDir)) {
+			return recovery, fmt.Errorf("%w: unexpected %s without a committed head", ErrCorrupt, name)
+		}
+	}
+	for _, name := range []string{revisionsDirectory, revisionIndexesDir} {
+		child := filepath.Join(dir, name)
+		if err := inspectRevisionDirectory(child); err != nil {
+			if headless && errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return recovery, requireRevisionPath(err)
+		}
+		entries, err := os.ReadDir(child)
+		if err != nil {
+			return recovery, err
+		}
+		batch := revisionCleanupBatch{dir: child}
+		for _, entry := range entries {
+			id, generated := recoveryCandidateID(name, entry)
+			if headless && (!generated || !staged[id]) {
+				return recovery, fmt.Errorf("%w: %s/%s has no head or matching stage", ErrCorrupt, name, entry.Name())
+			}
+			if !generated || (name == revisionsDirectory && retained[id]) ||
+				(name == revisionIndexesDir && id == head.Latest) {
+				continue
+			}
+			// A complete index for a headless first publication cannot refer
+			// to prior revisions. An interrupted write may leave partial JSON.
+			if headless && name == revisionIndexesDir {
+				var candidate revisionIndex
+				err := readRevisionJSON(filepath.Join(child, entry.Name()), &candidate)
+				if err != nil && !errors.Is(err, ErrCorrupt) {
+					return recovery, err
+				}
+				if err == nil && (len(candidate.IDs) != 1 || candidate.IDs[0] != id) {
+					return recovery, fmt.Errorf("%w: staged index %s refers to unexpected membership", ErrCorrupt, id)
+				}
+			}
+			batch.names = append(batch.names, entry.Name())
+		}
+		if len(batch.names) != 0 || (headless && len(stagedHeads.names) != 0) {
+			// Sync even empty directories before removing the evidence. A
+			// previous cleanup may have removed files without syncing them.
+			recovery.cleanup = append(recovery.cleanup, batch)
+		}
+	}
+	if len(stagedHeads.names) != 0 {
+		recovery.cleanup = append(recovery.cleanup, stagedHeads)
+	}
+	return recovery, nil
+}
+
+func recoveryCandidateID(directory string, entry os.DirEntry) (string, bool) {
+	if directory == revisionsDirectory {
+		return entry.Name(), entry.IsDir() && validRevisionStorageID(entry.Name())
+	}
+	id, ok := strings.CutSuffix(entry.Name(), ".json")
+	return id, ok && entry.Type().IsRegular() && validRevisionStorageID(id)
+}
+
+func verifyRevisionPayload(dir string, record metadataRecord) error {
+	if err := verifyRevisionFile(filepath.Join(dir, "source"), RevisionFile{Size: record.Size, SHA256: record.revision.SourceSHA256}); err != nil {
+		return err
+	}
+	for sitePath, expected := range record.revision.Files {
+		path, err := revisionSiteFilePath(filepath.Join(dir, "site"), sitePath)
+		if err == nil {
+			err = verifyRevisionFile(path, expected)
+		}
+		if err != nil {
+			return fmt.Errorf("verify site file %s: %w", sitePath, err)
+		}
+	}
+	return nil
+}
+
+func verifyRevisionFile(path string, expected RevisionFile) error {
+	info, err := inspectRegularRevisionFile(path)
+	if err != nil {
+		return requireRevisionPath(err)
+	}
+	if info.Size() != expected.Size {
+		return fmt.Errorf("%w: %s size does not match revision manifest", ErrCorrupt, filepath.Base(path))
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return requireRevisionPath(err)
+	}
+	defer file.Close()
+	digest := sha256.New()
+	n, err := io.Copy(digest, file)
+	if err != nil {
+		return err
+	}
+	if n != expected.Size || hex.EncodeToString(digest.Sum(nil)) != expected.SHA256 {
+		return fmt.Errorf("%w: %s does not match revision manifest", ErrCorrupt, filepath.Base(path))
+	}
+	return nil
+}

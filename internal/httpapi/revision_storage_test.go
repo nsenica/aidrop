@@ -4,6 +4,8 @@ package httpapi
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -93,6 +95,79 @@ func TestRESTAdaptersWithV2Storage(t *testing.T) {
 	if err != nil || string(file) != "/* asset */" {
 		t.Fatalf("pinned ZIP file after Markdown PUT = %q, %v", file, err)
 	}
+	deletions := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request(http.MethodDelete, path, "", nil))
+		deletions <- response
+	}()
+	select {
+	case deleted := <-deletions:
+		if deleted.Code != http.StatusNoContent {
+			t.Fatalf("artifact DELETE = %d, %s", deleted.Code, deleted.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("artifact DELETE blocked behind the source response")
+	}
+	afterDeletion := httptest.NewRecorder()
+	handler.ServeHTTP(afterDeletion, request(http.MethodGet, path+"/source", "", nil))
+	if afterDeletion.Code != http.StatusNotFound {
+		t.Fatalf("GET after artifact DELETE = %d, %s", afterDeletion.Code, afterDeletion.Body)
+	}
+	for _, id := range currentIDs {
+		if _, _, err := repository.GetRevision("demo", "site", id); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("direct read after deleting revision %s = %v", id, err)
+		}
+	}
+	recreated := httptest.NewRecorder()
+	handler.ServeHTTP(recreated, request(http.MethodPost, path, string(storage.FormatZIP), archive))
+	if recreated.Code != http.StatusCreated {
+		t.Fatalf("POST to recreate = %d, %s", recreated.Code, recreated.Body)
+	}
+	deleted := httptest.NewRecorder()
+	handler.ServeHTTP(deleted, request(http.MethodDelete, "/api/v1/projects/demo?confirm=demo", "", nil))
+	if deleted.Code != http.StatusNoContent {
+		t.Fatalf("project DELETE = %d, %s", deleted.Code, deleted.Body)
+	}
+}
+
+func TestV2DeletionUncertaintyInManagementErrors(t *testing.T) {
+	deletion := &storage.UncertainDeletionError{
+		Project: "demo", Artifact: "site", ArtifactID: "original-artifact",
+		OperationID: "example-operation", Err: errors.New("private filesystem context"),
+	}
+	check := func(body []byte) {
+		t.Helper()
+		expected := deletionUncertainty(deletion)
+		var got deletionUncertaintyResponse
+		if err := json.Unmarshal(body, &got); err != nil || got != expected ||
+			got.Code != "deletion_uncertain" || got.OperationID != deletion.OperationID || got.ArtifactID != deletion.ArtifactID ||
+			bytes.Contains(body, []byte(deletion.Err.Error())) {
+			t.Fatalf("deletion error response = %s, %v", body, err)
+		}
+	}
+	httpResponse := httptest.NewRecorder()
+	writeStorageError(httpResponse, deletion)
+	if httpResponse.Code != http.StatusInternalServerError {
+		t.Fatalf("HTTP status = %d", httpResponse.Code)
+	}
+	check(httpResponse.Body.Bytes())
+	toolResponse := toolStorageError(deletion)
+	if !toolResponse.IsError {
+		t.Fatal("MCP result did not indicate an error")
+	}
+	wrapped, err := json.Marshal(toolResponse.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result struct {
+		Error json.RawMessage `json:"error"`
+		OK    bool            `json:"ok"`
+	}
+	if err := json.Unmarshal(wrapped, &result); err != nil || result.OK {
+		t.Fatalf("MCP structured response = %s, %v", wrapped, err)
+	}
+	check(result.Error)
 }
 
 type blockedSourceResponse struct {
