@@ -86,11 +86,8 @@ func BuildProjection(revision RevisionRef, source []byte) (*Projection, error) {
 				projection.blocks = append(projection.blocks, projectBlock(node, tag, source))
 			}
 		case *ast.FencedCodeBlock:
-			switch string(node.Language(source)) {
-			case "mermaid":
-				projection.fences = append(projection.fences, DiagramFence{"mermaid", fenceRange(node, source)})
-			case "plantuml", "puml":
-				projection.fences = append(projection.fences, DiagramFence{"plantuml", fenceRange(node, source)})
+			if kind := diagramKind(node.Language(source)); kind != "" {
+				projection.fences = append(projection.fences, DiagramFence{kind, fenceRange(node, source)})
 			}
 		}
 		return ast.WalkContinue, nil
@@ -230,6 +227,26 @@ func writerText(raw []byte, verbatim bool) string {
 	}
 	_ = writer.Flush()
 	return html.UnescapeString(escaped.String())
+}
+
+func diagramKind(language []byte) string {
+	if len(language) == 0 {
+		return ""
+	}
+	// Goldmark prefixes the rendered language with "language-". The preview
+	// and selection adapter query HTML class tokens, which split on ASCII
+	// whitespace, including tabs that Goldmark leaves in the language string.
+	classes := strings.FieldsFunc("language-"+writerText(language, false), func(r rune) bool {
+		return strings.ContainsRune(" \t\n\r\f", r)
+	})
+	switch {
+	case slices.Contains(classes, "language-mermaid"):
+		return "mermaid"
+	case slices.Contains(classes, "language-plantuml"), slices.Contains(classes, "language-puml"):
+		return "plantuml"
+	default:
+		return ""
+	}
 }
 
 func fenceRange(node *ast.FencedCodeBlock, source []byte) ByteRange {

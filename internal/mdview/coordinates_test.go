@@ -212,6 +212,24 @@ func TestDiagramFenceHintsAndIndependentExactSource(t *testing.T) {
 	}
 }
 
+func TestDiagramFenceHintsUseRenderedClassTokens(t *testing.T) {
+	const plant = "```puml&Tab;metadata\n@startuml\nAlice -> Bob: Review\n@enduml\n```\n"
+	const ordinary = "```mermaid\u00a0metadata\nnot a diagram class\n```\n"
+	const mermaid = "```mermaid\tmetadata\nflowchart LR\n  A --> B\n```\n"
+	source := []byte(plant + "\n" + ordinary + "\n" + mermaid)
+	projection, err := BuildProjection(fixtureRevision, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []DiagramFence{
+		{"plantuml", sourceRange(t, source, plant, 0)},
+		{"mermaid", sourceRange(t, source, mermaid, 0)},
+	}
+	if got := projection.Manifest().DiagramFences; !reflect.DeepEqual(got, want) {
+		t.Errorf("fence hints = %+v, want %+v", got, want)
+	}
+}
+
 func TestMissingFenceTerminatorHasNoHint(t *testing.T) {
 	projection, err := BuildProjection(fixtureRevision, []byte("```mermaid\nflowchart LR\n"))
 	if err != nil {

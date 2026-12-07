@@ -53,6 +53,10 @@ explicit pinned identity. These independent paths can be used by AID-26.7.
 | Mermaid and PlantUML, including `puml` | Offer the whole corresponding source fence if its top-level opening and closing lines can be verified. For nested or unclosed fences offer the source pane without preselection. |
 | Original source larger than 64 KiB | Report `projection_limit` and use the exact source or revision path. The limit is specific to this proof's AST projection. |
 
+Diagram hints use the preview's HTML class tokens, including separators such as
+tabs in the fence info string. The adapter checks that the count and order of
+diagram kinds match the manifest before offering byte ranges.
+
 ## Fallback and evidence
 
 Show the reported reason and offer the original source pane first. For example,
@@ -75,5 +79,6 @@ Markdown fixture in `internal/mdview/testdata/coordinates.json` pins a SHA-256
 and preserves CRLF independently of checkout line-ending settings. Run
 `npm test -- markdown-coordinates.spec.js` from `browser-tests` using the browser
 setup described there. The Chromium tests check real ranges, repeated text,
-keyboard select-all and copy, precise source fence hints, and
-fallbacks. They attach observed coordinates and reasons to the Playwright report.
+keyboard select-all and copy, precise source fence hints for neighboring plain
+and tab-separated Mermaid fences, and fallbacks. They attach observed coordinates
+and reasons to the Playwright report.

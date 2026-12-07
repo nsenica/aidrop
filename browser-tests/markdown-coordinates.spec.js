@@ -268,3 +268,41 @@ test('local diagrams direct selection to their own original fence', async ({ pag
   }
   await attach(testInfo, { anchors });
 });
+
+test('tab-separated diagram metadata preserves neighboring Mermaid fence hints', async ({ page }, testInfo) => {
+  const fences = [
+    '```mermaid\tmetadata\nflowchart LR\n  A[First] --> B[Node]\n```\n',
+    '```mermaid\nflowchart LR\n  C[Second] --> D[Node]\n```\n',
+  ];
+  const source = fences.join('\n');
+  const input = { source, revision: { ...revision, artifact_id: 'fixture-mixed-mermaid' } };
+  await publishFixture('mixed-mermaid', Buffer.from(source));
+  await page.goto('/p/markdown-proof/mixed-mermaid/');
+  const diagrams = page.locator('.prose .mermaid-diagram');
+  await expect(diagrams.locator('svg')).toHaveCount(fences.length, { timeout: 30_000 });
+  await bindProof(page, validate(input));
+
+  const ranges = fences.map(fence => {
+    const start = Buffer.byteLength(source.slice(0, source.indexOf(fence)));
+    return { start_byte: start, end_byte: start + Buffer.byteLength(fence) };
+  });
+  const fallbacks = [];
+  for (const [index] of fences.entries()) {
+    fallbacks.push(await selectContents(diagrams.nth(index)));
+  }
+  expect(fallbacks).toEqual(ranges.map(source_range => ({
+    reason: 'rendered_diagram', next: 'source_pane', source_range,
+  })));
+
+  const anchors = [];
+  for (const [index, fence] of fences.entries()) {
+    const { selection } = await page.evaluate(range => {
+      window.markdownProof.openSource(range);
+      return window.markdownProof.captureSource();
+    }, fallbacks[index].source_range);
+    const anchor = validate({ ...input, exact: selection });
+    expect(anchor).toMatchObject({ ...ranges[index], quote: fence, provenance: 'verified_source' });
+    anchors.push(anchor);
+  }
+  await attach(testInfo, { fallbacks, anchors });
+});
