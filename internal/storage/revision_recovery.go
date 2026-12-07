@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -47,6 +48,9 @@ func (r *Repository) recoverRevisions() error {
 		}
 		plan = appendDeletionRecovery(plan, projectDir, artifacts)
 		for _, artifact := range artifacts {
+			if artifact.Name() == revisionProjectMarker && !artifact.IsDir() {
+				return fmt.Errorf("%w: invalid project presence marker in %s", ErrCorrupt, project.Name())
+			}
 			if ValidateSlug(artifact.Name()) != nil {
 				continue
 			}
@@ -69,7 +73,7 @@ func (r *Repository) recoverRevisions() error {
 		for _, batch := range recovery.cleanup {
 			if err := r.reclaimRevisionPaths(batch.dir, batch.names); err != nil {
 				slog.Warn("revision recovery cleanup incomplete", "error", err)
-				break // In particular, keep the staged-head evidence for a headless artifact.
+				break // Keep any staging evidence needed by the next recovery.
 			}
 		}
 	}
@@ -100,8 +104,9 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 	if err != nil && !headless {
 		return recovery, err
 	}
-	retained := make(map[string]bool, len(index.IDs))
-	for _, id := range index.IDs {
+	unbound := !headless && head.IndexSHA256 == ""
+	retained := make(map[string]int, len(index.IDs))
+	for position, id := range index.IDs {
 		record, err := r.readRevisionManifest(project, artifact, head, id)
 		if err == nil {
 			err = verifyRevisionPayload(r.payloadDir(project, artifact, id), record)
@@ -109,7 +114,7 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 		if err != nil {
 			return recovery, fmt.Errorf("validate revision %s: %w", id, err)
 		}
-		retained[id] = true
+		retained[id] = position
 	}
 
 	staged := make(map[string]bool)
@@ -121,6 +126,9 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 	for _, entry := range entries {
 		name := entry.Name()
 		if id, ok := strings.CutPrefix(name, revisionStagePrefix); ok && validRevisionStorageID(id) && entry.Type().IsRegular() {
+			if _, committed := retained[id]; unbound && committed {
+				return recovery, fmt.Errorf("%w: unbound index selects staged revision %s", ErrCorrupt, id)
+			}
 			staged[id] = true
 			stagedHeads.names = append(stagedHeads.names, name)
 		} else if headless && !(entry.IsDir() && (name == revisionsDirectory || name == revisionIndexesDir)) {
@@ -142,12 +150,32 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 		batch := revisionCleanupBatch{dir: child}
 		for _, entry := range entries {
 			id, generated := recoveryCandidateID(name, entry)
+			position, committed := retained[id]
 			if headless && (!generated || !staged[id]) {
 				return recovery, fmt.Errorf("%w: %s/%s has no head or matching stage", ErrCorrupt, name, entry.Name())
 			}
-			if !generated || (name == revisionsDirectory && retained[id]) ||
-				(name == revisionIndexesDir && id == head.Latest) {
+			if unbound && id != "" && !generated {
+				return recovery, fmt.Errorf("%w: unexpected entry type for %s/%s under an unbound index", ErrCorrupt, name, entry.Name())
+			}
+			if !generated || (name == revisionsDirectory && committed) || id == head.Latest {
 				continue
+			}
+			if unbound {
+				if committed {
+					// Surviving P02 generations witness older membership.
+					// Keep them until a publication supplies a bound head.
+					var prior revisionIndex
+					if err := readRevisionJSON(filepath.Join(child, entry.Name()), &prior); err != nil {
+						return recovery, requireRevisionPath(err)
+					}
+					if prior.ArtifactID != head.ArtifactID || !slices.Equal(prior.IDs, index.IDs[:position+1]) {
+						return recovery, fmt.Errorf("%w: selected index disagrees with prior generation %s", ErrCorrupt, id)
+					}
+					continue
+				}
+				if !staged[id] {
+					return recovery, fmt.Errorf("%w: %s/%s is not accounted for by the unbound index or staging", ErrCorrupt, name, entry.Name())
+				}
 			}
 			// A complete index for a headless first publication cannot refer
 			// to prior revisions. An interrupted write may leave partial JSON.
@@ -163,7 +191,7 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 			}
 			batch.names = append(batch.names, entry.Name())
 		}
-		if len(batch.names) != 0 || (headless && len(stagedHeads.names) != 0) {
+		if len(batch.names) != 0 || ((headless || unbound) && len(stagedHeads.names) != 0) {
 			// Sync even empty directories before removing the evidence. A
 			// previous cleanup may have removed files without syncing them.
 			recovery.cleanup = append(recovery.cleanup, batch)
@@ -177,10 +205,16 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 
 func recoveryCandidateID(directory string, entry os.DirEntry) (string, bool) {
 	if directory == revisionsDirectory {
-		return entry.Name(), entry.IsDir() && validRevisionStorageID(entry.Name())
+		if validRevisionStorageID(entry.Name()) {
+			return entry.Name(), entry.IsDir()
+		}
+		return "", false
 	}
 	id, ok := strings.CutSuffix(entry.Name(), ".json")
-	return id, ok && entry.Type().IsRegular() && validRevisionStorageID(id)
+	if ok && validRevisionStorageID(id) {
+		return id, entry.Type().IsRegular()
+	}
+	return "", false
 }
 
 func verifyRevisionPayload(dir string, record metadataRecord) error {

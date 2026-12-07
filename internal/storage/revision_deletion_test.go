@@ -195,6 +195,45 @@ func TestV2DeletionDurabilityAndReopen(t *testing.T) {
 	}
 }
 
+func TestV2ProjectPresenceFailuresPreserveLastArtifact(t *testing.T) {
+	for _, point := range []string{failProjectMarkerCreate, failProjectMarkerSync} {
+		t.Run(point, func(t *testing.T) {
+			dir := t.TempDir()
+			r := openTestV2(t, dir)
+			firstInput, latestInput := zipPublication(t, "site", "first"), zipPublication(t, "site", "latest")
+			first := publishTestRevision(t, r, firstInput, false)
+			latest := publishTestRevision(t, r, latestInput, true)
+			projectDir := filepath.Join(r.projectsDir, "alpha")
+			r.failpoint = failRevisionOperation(point, syscall.ENOSPC)
+			var uncertain *UncertainDeletionError
+			if err := r.DeleteArtifact("alpha", "site"); !errors.Is(err, syscall.ENOSPC) || errors.As(err, &uncertain) {
+				t.Fatalf("delete before recording project presence = %v", err)
+			}
+			if tombstones, err := filepath.Glob(filepath.Join(projectDir, deletionPrefix+"*")); err != nil || len(tombstones) != 0 {
+				t.Fatalf("pre-delete failure left tombstones %v: %v", tombstones, err)
+			}
+			closeTestV2(t, r)
+			r = openTestV2(t, dir)
+			assertRevisionIDs(t, r, "alpha", "site", first.RevisionID, latest.RevisionID)
+			checkStoredRevision(t, r, first, firstInput)
+			checkStoredRevision(t, r, latest, latestInput)
+			if err := r.DeleteArtifact("alpha", "site"); err != nil {
+				t.Fatal(err)
+			}
+			closeTestV2(t, r)
+			r = openTestV2(t, dir)
+			if artifacts, err := r.ListArtifacts("alpha"); err != nil || len(artifacts) != 0 {
+				t.Fatalf("project after retry = %v, %v", artifacts, err)
+			}
+			if projects, err := r.ListProjects(); err != nil || !slices.Equal(projects, []string{"alpha"}) {
+				t.Fatalf("projects after retry = %v, %v", projects, err)
+			}
+			assertDeletedRevision(t, r, first)
+			assertDeletedRevision(t, r, latest)
+		})
+	}
+}
+
 func TestV2InterruptedDeletionBeforeDirectorySync(t *testing.T) {
 	dir := t.TempDir()
 	r := openTestV2(t, dir)
@@ -212,7 +251,13 @@ func TestV2InterruptedDeletionBeforeDirectorySync(t *testing.T) {
 	r = openTestV2(t, dir)
 	assertDeletedRevision(t, r, first)
 	assertDeletedRevision(t, r, latest)
-	assertPayloadCount(t, filepath.Join(r.projectsDir, "alpha"), 0)
+	entries, err := os.ReadDir(filepath.Join(r.projectsDir, "alpha"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != revisionProjectMarker {
+		t.Fatalf("recovered project entries = %v, %v", entries, err)
+	}
+	if artifacts, err := r.ListArtifacts("alpha"); err != nil || len(artifacts) != 0 {
+		t.Fatalf("recovered project = %v, %v", artifacts, err)
+	}
 }
 
 func TestV2InterruptedDeletionProbe(t *testing.T) {

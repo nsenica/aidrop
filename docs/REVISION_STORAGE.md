@@ -19,6 +19,7 @@ v2/projects/<project>/<artifact>/
         site/<normalized-file-path>       (ZIP only)
     review.json                           (reserved for AID-26.6)
     .head-<revision-id>                    (staged head, if present)
+v2/projects/<project>/.project/           (empty directory recording project presence)
 ```
 
 Deleted namespaces move to a sibling `.delete-<operation-id>` directory
@@ -39,10 +40,10 @@ publish to distinct artifacts concurrently.
    absent head permits creation. Replacement keeps the artifact ID and
    creation time and advances the modification time. Each attempt allocates
    a fresh revision ID, even when the source bytes are identical.
-2. For the first publication, write and sync the staged head and sync its
-   containing directory before writing the candidate payload or index. The
-   staged name identifies the candidate if a process exits before switching
-   the head.
+2. For the first publication or a replacement of an older P02 head, write
+   and sync the staged head and sync its containing directory before writing
+   the candidate payload or index. The staged name identifies the candidate
+   if a process exits before switching the head.
 3. Write and sync the exact upload, the extracted ZIP files and directories,
    and an immutable manifest. The manifest contains the publication metadata,
    artifact and revision IDs, source SHA-256, and the normalized served ZIP
@@ -51,16 +52,18 @@ publish to distinct artifacts concurrently.
 4. Write and sync a new immutable index with the full ordered membership.
    The new revision ID also names this index generation. Sync the revision
    and index directory entries and the ancestor links into the catalog.
-5. For a replacement, write and sync the staged head. Rename the staged head
-   to `head.json`, then sync the containing directory before returning success.
+5. If the head has yet to be staged, write and sync it now. Rename the staged
+   head to `head.json`, then sync the containing directory before returning
+   success.
 
 The small head identifies the artifact and latest revision, which selects the
-sole authoritative index. An ID in an old index, a directory name, or a staged
-head confers no membership. All storage reads resolve a head and validate its
-index before selecting a manifest. The pinned APIs require a revision ID and
-return an error for an unknown revision. ZIP file reads require manifest
-membership, and source and file reads check the size and SHA-256 of returned
-bytes. Metadata reads can inspect the manifest without opening those files.
+sole authoritative index. Newly written heads include `index_sha256`, the
+SHA-256 of the exact selected index bytes. Storage reads validate the selected
+index and its recorded digest before selecting a manifest. The pinned APIs
+require a revision ID and return an error for an unknown revision. ZIP file
+reads require manifest membership, and source and file reads check the size
+and SHA-256 of returned bytes. Metadata reads can inspect the manifest without
+opening those files.
 Latest storage adapters retain the legacy metadata and byte return types.
 `CreateRevision` and `ReplaceRevision` return the transaction's own identity
 at success so a concurrent write cannot change the result being reported.
@@ -102,6 +105,15 @@ evidence is removed. An older interrupted P02 create that left a payload or
 index without this evidence is ambiguous. Startup reports corruption and
 preserves the files for operator inspection.
 
+A P02 head can lack `index_sha256`. For these heads, recovery checks that
+surviving older index generations agree with the corresponding ordered
+prefixes of the selected index. It keeps those generations as evidence and
+requires matching staging evidence for generated state outside the selected
+index. Contradictions or unexplained generated state abort startup before
+cleanup. If both an older revision and its index evidence are already gone,
+the P02 head has no checksum that can independently attest to its original
+membership. The next successful replacement writes a head with the digest.
+
 ## Explicit deletion and reconciliation
 
 Artifact deletion takes the artifact write lock. Project deletion requires
@@ -113,6 +125,13 @@ follow-up sync are best-effort. If cleanup fails, the app logs the failure and
 startup can retry from the hidden namespace. Confirmed deletes stay outside
 the catalog throughout cleanup. A request that had already copied its bytes
 can still finish after a delete.
+
+Before renaming an artifact for deletion, the repository creates the empty
+`.project` marker if needed and syncs the project directory. A failure at this
+step leaves the artifact active and the deletion can be retried. The marker
+keeps an empty project visible until explicit project deletion. A project
+directory left by an interrupted first publication stays hidden until a
+publication commits.
 
 A rename or commit sync error returns `UncertainDeletionError` with the
 requested scope, operation ID and, for an artifact, its original artifact ID.

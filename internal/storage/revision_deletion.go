@@ -8,7 +8,10 @@ import (
 )
 
 const (
+	revisionProjectMarker     = ".project"
 	deletionPrefix            = ".delete-"
+	failProjectMarkerCreate   = "revision-project-marker-create"
+	failProjectMarkerSync     = "revision-project-marker-sync"
 	failRevisionDeleteRename  = "revision-delete-rename"
 	failRevisionDeleteSync    = "revision-delete-sync"
 	failRevisionCleanupRemove = "revision-cleanup-remove"
@@ -33,6 +36,22 @@ func (e *UncertainDeletionError) Error() string {
 }
 
 func (e *UncertainDeletionError) Unwrap() error { return e.Err }
+
+// Record project presence while a committed artifact still witnesses it.
+// Distinct artifact deletions can both create and sync the same empty marker.
+func (r *Repository) preserveProjectBeforeArtifactDelete(projectDir string) error {
+	err := r.injectFailure(failProjectMarkerCreate)
+	if err == nil {
+		err = makeRevisionDirectory(filepath.Join(projectDir, revisionProjectMarker))
+	}
+	if err != nil {
+		return fmt.Errorf("record project presence: %w", err)
+	}
+	if err := r.syncRevisionDirectory(projectDir, failProjectMarkerSync); err != nil {
+		return fmt.Errorf("sync project presence: %w", err)
+	}
+	return nil
+}
 
 // The caller holds the artifact write lock or exclusive catalog ownership.
 func (r *Repository) deleteRevisionNamespace(path, project, artifact, artifactID string) error {

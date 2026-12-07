@@ -21,17 +21,17 @@ const (
 )
 
 const (
-	failBeforeRevisionStage = "before-revision-stage"
-	failRevisionSourceWrite = "revision-source-write"
-	failAfterRevisionStage  = "after-revision-stage"
-	failBeforeRevisionIndex = "before-revision-index"
-	failRevisionIndexWrite  = "revision-index-write"
-	failAfterRevisionIndex  = "after-revision-index"
-	failRevisionHeadWrite   = "revision-head-write"
-	failInitialStageSync    = "initial-stage-sync"
-	failBeforeRevisionHead  = "before-revision-head"
-	failRevisionHeadRename  = "revision-head-rename"
-	failRevisionHeadSync    = "revision-head-sync"
+	failBeforeRevisionStage    = "before-revision-stage"
+	failRevisionSourceWrite    = "revision-source-write"
+	failAfterRevisionStage     = "after-revision-stage"
+	failBeforeRevisionIndex    = "before-revision-index"
+	failRevisionIndexWrite     = "revision-index-write"
+	failAfterRevisionIndex     = "after-revision-index"
+	failRevisionHeadWrite      = "revision-head-write"
+	failEarlyRevisionStageSync = "early-revision-stage-sync"
+	failBeforeRevisionHead     = "before-revision-head"
+	failRevisionHeadRename     = "revision-head-rename"
+	failRevisionHeadSync       = "revision-head-sync"
 )
 
 var (
@@ -70,8 +70,9 @@ func (e *UncertainPublicationError) Unwrap() error { return e.Err }
 
 // The publication ID also names the index generation created by that publication.
 type revisionHead struct {
-	ArtifactID string `json:"artifact_id"`
-	Latest     string `json:"latest_revision_id"`
+	ArtifactID  string `json:"artifact_id"`
+	Latest      string `json:"latest_revision_id"`
+	IndexSHA256 string `json:"index_sha256"`
 }
 
 type revisionIndex struct {
@@ -225,6 +226,13 @@ func (r *Repository) publishRevision(input NewArtifact, replace bool) (Revision,
 }
 
 func (r *Repository) commitRevision(projectDir, artifactDir string, head revisionHead, index revisionIndex, revision Revision, input NewArtifact) error {
+	indexBody, err := json.Marshal(index)
+	if err != nil {
+		return fmt.Errorf("encode revision index: %w", err)
+	}
+	earlyStage := head.IndexSHA256 == ""
+	head.IndexSHA256 = sha256Hex(indexBody)
+
 	revisionsDir := filepath.Join(artifactDir, revisionsDirectory)
 	indexesDir := filepath.Join(artifactDir, revisionIndexesDir)
 	for _, dir := range []string{projectDir, artifactDir, revisionsDir, indexesDir} {
@@ -246,15 +254,14 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	if err := r.injectFailure(failBeforeRevisionStage); err != nil {
 		return err
 	}
-	initial := len(index.IDs) == 1
-	if initial {
-		// The staged head distinguishes an interrupted first publish from a
-		// missing committed head. Make the evidence durable before any payload.
+	if earlyStage {
+		// A missing or unbound prior head cannot establish that a candidate
+		// is uncommitted. Make the staging evidence durable before any payload.
 		if err := r.stageRevisionHead(headTemp, head); err != nil {
 			return err
 		}
-		if err := r.syncRevisionDirectory(artifactDir, failInitialStageSync); err != nil {
-			return fmt.Errorf("sync initial publication stage: %w", err)
+		if err := r.syncRevisionDirectory(artifactDir, failEarlyRevisionStageSync); err != nil {
+			return fmt.Errorf("sync early publication stage: %w", err)
 		}
 	}
 	if err := os.Mkdir(revisionDir, 0o750); err != nil {
@@ -264,9 +271,9 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	defer func() {
 		// Once the head rename is attempted, only reconciliation may decide what is unreachable.
 		if !headRenameAttempted {
-			// A headless artifact needs this evidence until candidate
+			// Recovery needs an early stage until candidate
 			// removal is durable. Startup removes it after cleanup.
-			if !initial {
+			if !earlyStage {
 				_ = os.Remove(headTemp)
 			}
 			_ = os.Remove(indexPath)
@@ -300,7 +307,7 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	if err := r.injectFailure(failRevisionIndexWrite); err != nil {
 		return fmt.Errorf("stage revision index: %w", err)
 	}
-	if err := writeRevisionJSON(indexPath, index); err != nil {
+	if err := writeSyncedFile(indexPath, indexBody, 0o640); err != nil {
 		return fmt.Errorf("stage revision index: %w", err)
 	}
 	for _, dir := range []string{revisionsDir, indexesDir, artifactDir, projectDir, r.projectsDir} {
@@ -311,7 +318,7 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	if err := r.injectFailure(failAfterRevisionIndex); err != nil {
 		return err
 	}
-	if !initial {
+	if !earlyStage {
 		if err := r.stageRevisionHead(headTemp, head); err != nil {
 			return err
 		}
@@ -321,7 +328,7 @@ func (r *Repository) commitRevision(projectDir, artifactDir string, head revisio
 	}
 
 	headRenameAttempted = true
-	err := r.injectFailure(failRevisionHeadRename)
+	err = r.injectFailure(failRevisionHeadRename)
 	if err == nil {
 		err = os.Rename(headTemp, filepath.Join(artifactDir, revisionHeadName))
 	}

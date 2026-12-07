@@ -513,7 +513,12 @@ func (r *Repository) listArtifacts(project string) ([]Metadata, error) {
 		artifacts = append(artifacts, record.Metadata)
 	}
 	if r.volume != nil && len(artifacts) == 0 {
-		return nil, fmt.Errorf("%w: project %q", ErrNotFound, project)
+		if err := inspectRevisionDirectory(filepath.Join(projectDir, revisionProjectMarker)); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, fmt.Errorf("%w: project %q", ErrNotFound, project)
+			}
+			return nil, err
+		}
 	}
 	sort.Slice(artifacts, func(i, j int) bool {
 		return artifacts[i].Artifact < artifacts[j].Artifact
@@ -537,6 +542,9 @@ func (r *Repository) DeleteArtifact(project, artifact string) error {
 	if r.volume != nil {
 		head, _, err := r.readRevisionIndex(project, artifact)
 		if err != nil {
+			return err
+		}
+		if err := r.preserveProjectBeforeArtifactDelete(projectDir); err != nil {
 			return err
 		}
 		return r.deleteRevisionNamespace(artifactDir, project, artifact, head.ArtifactID)

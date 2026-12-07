@@ -131,6 +131,72 @@ func TestRESTAdaptersWithV2Storage(t *testing.T) {
 	}
 }
 
+func TestRESTAdaptersWithV2StorageKeepEmptyProjectUntilProjectDelete(t *testing.T) {
+	const token = "test-token"
+	const artifacts = "/api/v1/projects/demo/artifacts"
+	const projectPage = "/p/demo/"
+	root := t.TempDir()
+	open := func() (*storage.Repository, http.Handler) {
+		t.Helper()
+		repository, err := storage.OpenV2(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := repository.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return repository, NewHandler(config.Config{BearerToken: token}, repository)
+	}
+	repository, handler := open()
+	post := performRequest(handler, http.MethodPost, artifacts+"/site", token, "text/markdown", []byte("# Site\n"))
+	if post.Code != http.StatusCreated {
+		t.Fatalf("artifact POST = %d, %s", post.Code, post.Body)
+	}
+	deleted := performRequest(handler, http.MethodDelete, artifacts+"/site", token, "", nil)
+	if deleted.Code != http.StatusNoContent {
+		t.Fatalf("artifact DELETE = %d, %s", deleted.Code, deleted.Body)
+	}
+	assertEmptyProject := func(handler http.Handler) {
+		t.Helper()
+		projects := performRequest(handler, http.MethodGet, "/api/v1/projects", token, "", nil)
+		var slugs []string
+		if err := json.Unmarshal(projects.Body.Bytes(), &slugs); projects.Code != http.StatusOK || err != nil ||
+			!slices.Equal(slugs, []string{"demo"}) {
+			t.Errorf("project listing = %d, %s", projects.Code, projects.Body)
+		}
+		list := performRequest(handler, http.MethodGet, artifacts, token, "", nil)
+		if list.Code != http.StatusOK || !bytes.Equal(bytes.TrimSpace(list.Body.Bytes()), []byte("[]")) {
+			t.Errorf("empty artifact listing = %d, %s", list.Code, list.Body)
+		}
+		page := performRequest(handler, http.MethodGet, projectPage, "", "", nil)
+		if page.Code != http.StatusOK || !bytes.Contains(page.Body.Bytes(), []byte("No artifacts")) {
+			t.Errorf("empty project page = %d, %s", page.Code, page.Body)
+		}
+	}
+	assertEmptyProject(handler)
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	repository, handler = open()
+	assertEmptyProject(handler)
+	deleted = performRequest(handler, http.MethodDelete, "/api/v1/projects/demo?confirm=demo", token, "", nil)
+	if deleted.Code != http.StatusNoContent {
+		t.Fatalf("empty project DELETE = %d, %s", deleted.Code, deleted.Body)
+	}
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, handler = open()
+	for _, path := range []string{artifacts, projectPage} {
+		response := performRequest(handler, http.MethodGet, path, token, "", nil)
+		if response.Code != http.StatusNotFound {
+			t.Errorf("GET %s after explicit project DELETE = %d, %s", path, response.Code, response.Body)
+		}
+	}
+}
+
 func TestV2DeletionUncertaintyInManagementErrors(t *testing.T) {
 	deletion := &storage.UncertainDeletionError{
 		Project: "demo", Artifact: "site", ArtifactID: "original-artifact",

@@ -146,23 +146,40 @@ func (r *Repository) readRevisionIndex(project, artifact string) (revisionHead, 
 			return revisionHead{}, revisionIndex{}, err
 		}
 	}
-	var head revisionHead
-	if err := readRevisionJSON(filepath.Join(artifactDir, revisionHeadName), &head); err != nil {
+	var storedHead struct {
+		revisionHead
+		IndexDigest json.RawMessage `json:"index_sha256"`
+	}
+	if err := readRevisionJSON(filepath.Join(artifactDir, revisionHeadName), &storedHead); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			err = fmt.Errorf("%w: %s/%s", ErrNotFound, project, artifact)
 		}
 		return revisionHead{}, revisionIndex{}, err
 	}
+	head := storedHead.revisionHead
 	if !validRevisionStorageID(head.ArtifactID) || !validRevisionStorageID(head.Latest) {
 		return revisionHead{}, revisionIndex{}, fmt.Errorf("%w: invalid revision head", ErrCorrupt)
+	}
+	// Only an absent digest denotes a P02 head. A present field must be valid.
+	if storedHead.IndexDigest != nil {
+		if err := json.Unmarshal(storedHead.IndexDigest, &head.IndexSHA256); err != nil || !validSHA256(head.IndexSHA256) {
+			return revisionHead{}, revisionIndex{}, fmt.Errorf("%w: invalid selected index digest in revision head", ErrCorrupt)
+		}
 	}
 	indexDir := filepath.Join(artifactDir, revisionIndexesDir)
 	if err := requireRevisionDirectory(indexDir); err != nil {
 		return revisionHead{}, revisionIndex{}, err
 	}
-	var index revisionIndex
-	if err := readRevisionJSON(filepath.Join(indexDir, head.Latest+".json"), &index); err != nil {
+	body, err := readRegularRevisionFile(filepath.Join(indexDir, head.Latest+".json"))
+	if err != nil {
 		return revisionHead{}, revisionIndex{}, requireRevisionPath(err)
+	}
+	if head.IndexSHA256 != "" && sha256Hex(body) != head.IndexSHA256 {
+		return revisionHead{}, revisionIndex{}, fmt.Errorf("%w: selected index digest does not match revision head", ErrCorrupt)
+	}
+	var index revisionIndex
+	if err := json.Unmarshal(body, &index); err != nil {
+		return revisionHead{}, revisionIndex{}, fmt.Errorf("%w: decode selected index: %v", ErrCorrupt, err)
 	}
 	if err := validateRevisionIndex(head, index); err != nil {
 		return revisionHead{}, revisionIndex{}, err

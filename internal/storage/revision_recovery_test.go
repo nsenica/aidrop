@@ -4,6 +4,7 @@ package storage
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -14,6 +15,152 @@ import (
 	"testing"
 )
 
+func TestV2RecoveryRejectsSelectedIndexWithOmittedRevision(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "bound index"
+		if legacy {
+			name = "P02 index"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			r := openTestV2(t, dir)
+			input := zipPublication(t, "site", "committed")
+			first := publishTestRevision(t, r, input, false)
+			latest := publishTestRevision(t, r, input, true)
+			artifactDir := filepath.Join(r.projectsDir, "alpha", "site")
+			closeTestV2(t, r)
+			if legacy {
+				writeP02Head(t, artifactDir, latest)
+			} else {
+				// Old generations need not exist once a bound index has
+				// been validated and reclaimed on a prior open.
+				removeFixture(t, filepath.Join(artifactDir, revisionIndexesDir, first.RevisionID+".json"))
+			}
+			indexPath := filepath.Join(artifactDir, revisionIndexesDir, latest.RevisionID+".json")
+			original, err := os.ReadFile(indexPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			edited, err := json.Marshal(revisionIndex{ArtifactID: latest.ArtifactID, IDs: []string{latest.RevisionID}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeRevisionFixture(t, indexPath, edited)
+			if opened, err := OpenV2(dir); !errors.Is(err, ErrCorrupt) {
+				if opened != nil {
+					closeTestV2(t, opened)
+				}
+				t.Errorf("recovery accepted an index with an omitted revision: %v", err)
+			}
+			if legacy {
+				if _, err := os.Stat(filepath.Join(artifactDir, revisionIndexesDir, first.RevisionID+".json")); err != nil {
+					t.Errorf("recovery discarded the old index: %v", err)
+				}
+			}
+			writeRevisionFixture(t, indexPath, original)
+			r = openTestV2(t, dir)
+			assertRevisionIDs(t, r, "alpha", "site", first.RevisionID, latest.RevisionID)
+			checkStoredRevision(t, r, first, input)
+			checkStoredRevision(t, r, latest, input)
+		})
+	}
+}
+
+func writeP02Head(t *testing.T, artifactDir string, latest Revision) {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"artifact_id": latest.ArtifactID, "latest_revision_id": latest.RevisionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRevisionFixture(t, filepath.Join(artifactDir, revisionHeadName), body)
+}
+
+func TestV2RecoveryPreservesP02HistoryUntilBoundPublication(t *testing.T) {
+	dir := t.TempDir()
+	r := openTestV2(t, dir)
+	firstInput := zipPublication(t, "site", "first")
+	latestInput := zipPublication(t, "site", "latest")
+	first := publishTestRevision(t, r, firstInput, false)
+	latest := publishTestRevision(t, r, latestInput, true)
+	artifactDir := filepath.Join(r.projectsDir, "alpha", "site")
+	indexesDir := filepath.Join(artifactDir, revisionIndexesDir)
+	closeTestV2(t, r)
+	writeP02Head(t, artifactDir, latest)
+
+	r = openTestV2(t, dir)
+	assertRevisionIDs(t, r, "alpha", "site", first.RevisionID, latest.RevisionID)
+	checkStoredRevision(t, r, first, firstInput)
+	checkStoredRevision(t, r, latest, latestInput)
+	assertPayloadCount(t, indexesDir, 2)
+	r.failpoint = failRevisionOperation(failEarlyRevisionStageSync, syscall.ENOSPC)
+	if _, err := r.ReplaceRevision(latestInput); !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("early replacement stage error = %v", err)
+	}
+	assertPayloadCount(t, indexesDir, 2)
+	assertPayloadCount(t, filepath.Join(artifactDir, revisionsDirectory), 2)
+	staged := stageTestRevision(t, r, latestInput, true)
+	closeTestV2(t, r)
+
+	r, err := openV2(dir, failRevisionOperation(failRevisionCleanupSync, syscall.EIO))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(artifactDir, revisionStagePrefix+staged)); err != nil {
+		t.Fatalf("lost staging evidence after a failed cleanup sync: %v", err)
+	}
+	assertRevisionIDs(t, r, "alpha", "site", first.RevisionID, latest.RevisionID)
+	closeTestV2(t, r)
+	r = openTestV2(t, dir)
+	assertRevisionPathAbsent(t, filepath.Join(artifactDir, revisionStagePrefix+staged))
+	assertRevisionPathAbsent(t, filepath.Join(indexesDir, staged+".json"))
+	assertRevisionPathAbsent(t, filepath.Join(artifactDir, revisionsDirectory, staged))
+	assertPayloadCount(t, indexesDir, 2)
+
+	third := publishTestRevision(t, r, latestInput, true)
+	closeTestV2(t, r)
+	r = openTestV2(t, dir)
+	assertPayloadCount(t, indexesDir, 1)
+	assertRevisionIDs(t, r, "alpha", "site", first.RevisionID, latest.RevisionID, third.RevisionID)
+	checkStoredRevision(t, r, first, firstInput)
+	checkStoredRevision(t, r, latest, latestInput)
+	checkStoredRevision(t, r, third, latestInput)
+}
+
+func TestV2RecoveryRejectsConflictingP02Evidence(t *testing.T) {
+	for _, conflict := range []string{"reordered membership", "committed revision with staged head"} {
+		t.Run(conflict, func(t *testing.T) {
+			dir := t.TempDir()
+			r := openTestV2(t, dir)
+			input := zipPublication(t, "site", "committed")
+			first := publishTestRevision(t, r, input, false)
+			second := publishTestRevision(t, r, input, true)
+			latest := publishTestRevision(t, r, input, true)
+			artifactDir := filepath.Join(r.projectsDir, "alpha", "site")
+			closeTestV2(t, r)
+			writeP02Head(t, artifactDir, latest)
+			if conflict == "reordered membership" {
+				body, err := json.Marshal(revisionIndex{ArtifactID: latest.ArtifactID, IDs: []string{second.RevisionID, first.RevisionID, latest.RevisionID}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeRevisionFixture(t, filepath.Join(artifactDir, revisionIndexesDir, latest.RevisionID+".json"), body)
+			} else {
+				writeRevisionFixture(t, filepath.Join(artifactDir, revisionStagePrefix+first.RevisionID), nil)
+			}
+			if opened, err := OpenV2(dir); !errors.Is(err, ErrCorrupt) {
+				if opened != nil {
+					closeTestV2(t, opened)
+				}
+				t.Fatalf("open with conflicting P02 evidence = %v", err)
+			}
+			assertPayloadCount(t, filepath.Join(artifactDir, revisionIndexesDir), 3)
+			assertPayloadCount(t, filepath.Join(artifactDir, revisionsDirectory), 3)
+		})
+	}
+}
+
 func TestV2RecoveryPreservesEvidenceAcrossCatalogOnCorruption(t *testing.T) {
 	tests := []struct {
 		name string
@@ -22,6 +169,13 @@ func TestV2RecoveryPreservesEvidenceAcrossCatalogOnCorruption(t *testing.T) {
 	}{
 		{"missing head", func(_, _ Revision) string { return revisionHeadName }, removeFixture},
 		{"malformed head", func(_, _ Revision) string { return revisionHeadName }, corruptFixture},
+		{"null index digest in head", func(_, _ Revision) string { return revisionHeadName }, func(t *testing.T, path string) {
+			var head revisionHead
+			if err := readRevisionJSON(path, &head); err != nil {
+				t.Fatal(err)
+			}
+			writeRevisionFixture(t, path, []byte(`{"artifact_id":"`+head.ArtifactID+`","latest_revision_id":"`+head.Latest+`","index_sha256":null}`))
+		}},
 		{"missing selected index", func(_, latest Revision) string {
 			return filepath.Join(revisionIndexesDir, latest.RevisionID+".json")
 		}, removeFixture},
@@ -186,7 +340,7 @@ func TestV2HeadlessRecoveryKeepsStageUntilCandidateCleanupIsDurable(t *testing.T
 func TestV2InitialStageSyncFailureDoesNotWritePayloadOrIndex(t *testing.T) {
 	dir := t.TempDir()
 	r := openTestV2(t, dir)
-	r.failpoint = failRevisionOperation(failInitialStageSync, syscall.ENOSPC)
+	r.failpoint = failRevisionOperation(failEarlyRevisionStageSync, syscall.ENOSPC)
 	input := zipPublication(t, "site", "first")
 	if _, err := r.CreateRevision(input); !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("create error = %v", err)
