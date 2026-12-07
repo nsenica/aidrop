@@ -1,0 +1,4 @@
+{
+  "source": "# Coordinate proof\r\n\r\necho and echo\r\n\r\necho and echo\r\n\r\nBefore [linked *strong*](https://example.test/) &amp; &#x1F680; \\* and `<&>` after.\r\n\r\nSoft line with é 😀\r\nnext line &NotEqualTilde;.\r\n\r\n| Heading | Value |\r\n| --- | --- |\r\n| cell | ready |\r\n\r\n- first item\r\n- second item\r\n\r\n```go\r\nprintln(\"hi\")\r\n```\r\n\r\nRaw <span>inline</span> markup.\r\n\r\n<script>window.fixtureScriptRan = true</script>\r\n\r\n[unsafe destination](javascript:alert%281%29)\r\n\r\n```mermaid\r\nflowchart LR\r\n  A[Upload] --> B[Preview]\r\n```\r\n\r\n~~~puml\r\n@startuml\r\nAlice -> Bob: Review\r\n@enduml\r\n~~~\r\n\r\nLast paragraph.\r\n",
+  "source_sha256": "3a6ce13631ab62ccd57021ef0b463edd523c9b2aa3aaca35a2b42a1c875732f2"
+}

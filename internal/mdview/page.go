@@ -129,7 +129,7 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
     (() => {
       const encoded = document.getElementById("markdown-source-data").value;
       const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
-      const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
       const textarea = document.getElementById("markdown-source");
       textarea.value = source;
       document.getElementById("copy-source").addEventListener("click", async () => {
@@ -370,9 +370,8 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
 // renderer omits raw HTML and potentially dangerous link destinations by default.
 // The only trusted HTML passed to the template is output from that renderer.
 func RenderPage(project, artifact string, source []byte) ([]byte, bool, error) {
-	parser := goldmark.New(goldmark.WithExtensions(extension.GFM))
 	var rendered bytes.Buffer
-	if err := parser.Convert(source, &rendered); err != nil {
+	if err := markdown().Convert(source, &rendered); err != nil {
 		return nil, false, err
 	}
 	hasMermaid := bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
@@ -390,4 +389,8 @@ func RenderPage(project, artifact string, source []byte) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	return page.Bytes(), hasPlantUML, nil
+}
+
+func markdown() goldmark.Markdown {
+	return goldmark.New(goldmark.WithExtensions(extension.GFM))
 }
