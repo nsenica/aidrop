@@ -476,3 +476,30 @@ test('local Mermaid and PlantUML previews render without remote requests', async
   await expect(page.locator('.plantuml-diagram img[alt="PlantUML diagram"]')).toBeVisible({ timeout: 30_000 });
   assert.deepEqual(externalRequests, [], `diagram rendering made remote requests: ${externalRequests.join(', ')}`);
 });
+
+test('public catalog Open artifact links have distinct accessible names and destinations', async ({ page }) => {
+  const projectPath = `/p/${PROJECT}/`;
+  const artifacts = [HTML_ARTIFACT, ZIP_ARTIFACT, MARKDOWN_ARTIFACT];
+  await page.goto(projectPath);
+  await expect(page.getByRole('link').filter({ hasText: 'Open artifact' })).toHaveCount(artifacts.length);
+
+  for (const artifact of artifacts) {
+    const title = page.getByRole('link', { name: artifact, exact: true });
+    const card = page.getByRole('listitem').filter({ has: title });
+    const action = card.getByRole('link').filter({ hasText: 'Open artifact' });
+    const destination = `${projectPath}${artifact}/`;
+
+    await expect(action).toBeVisible();
+    await expect(action).toHaveText('Open artifact ↗');
+    await expect(action).toHaveAccessibleName(`Open artifact: ${artifact}`);
+    await expect(title).toHaveAttribute('href', destination);
+    await expect(action).toHaveAttribute('href', destination);
+
+    await title.focus();
+    await page.keyboard.press('Tab');
+    await expect(action).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(destination);
+    await page.goBack();
+  }
+});

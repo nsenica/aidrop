@@ -158,7 +158,7 @@ var catalogTemplate = template.Must(template.New("catalog").Parse(`{{define "sty
       {{range .Artifacts}}
       <li class="artifact-card">
         <div class="artifact-main"><h2 class="artifact-title"><a href="{{.PublicURL}}">{{.Artifact}}</a></h2><div class="artifact-meta"><span class="format"><span class="format-dot" aria-hidden="true"></span>{{.Format}}</span><span class="modified">Modified <time datetime="{{.ModifiedAtISO}}">{{.ModifiedAtText}}</time></span></div></div>
-        <a class="artifact-open" href="{{.PublicURL}}">Open artifact <span aria-hidden="true">↗</span></a>
+        <a class="artifact-open" href="{{.PublicURL}}" aria-label="Open artifact: {{.Artifact}}">Open artifact <span aria-hidden="true">↗</span></a>
       </li>
       {{end}}
     </ul>
