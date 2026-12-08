@@ -47,14 +47,17 @@ var (
 
 // Metadata is the stable, public description of an artifact.
 type Metadata struct {
-	Project    string    `json:"project"`
-	Artifact   string    `json:"artifact"`
-	Format     Format    `json:"format"`
-	CreatedAt  time.Time `json:"created_at"`
-	ModifiedAt time.Time `json:"modified_at"`
-	PublicURL  string    `json:"url"`
-	Size       int64     `json:"size"`
-	EntryPoint string    `json:"entry_point,omitempty"`
+	Project      string    `json:"project"`
+	Artifact     string    `json:"artifact"`
+	Format       Format    `json:"format"`
+	CreatedAt    time.Time `json:"created_at"`
+	ModifiedAt   time.Time `json:"modified_at"`
+	PublicURL    string    `json:"url"`
+	Size         int64     `json:"size"`
+	EntryPoint   string    `json:"entry_point,omitempty"`
+	ArtifactID   string    `json:"artifact_id,omitempty"`
+	RevisionID   string    `json:"revision_id,omitempty"`
+	SourceSHA256 string    `json:"source_sha256,omitempty"`
 }
 
 // NewArtifact describes the source bytes to persist under a project-scoped slug.
@@ -572,9 +575,18 @@ func (r *Repository) DeleteArtifact(project, artifact string) error {
 
 // Replace atomically switches an existing artifact to a complete new payload.
 func (r *Repository) Replace(input NewArtifact) (Metadata, error) {
+	return r.ReplaceIfMatch(input, nil)
+}
+
+// ReplaceIfMatch compares the expected revision IDs in the publication transaction.
+// nil permits unconditional replacement, and "*" matches any existing artifact.
+func (r *Repository) ReplaceIfMatch(input NewArtifact, expected []string) (Metadata, error) {
 	if r.volume != nil {
-		revision, err := r.ReplaceRevision(input)
+		revision, err := r.publishRevision(input, true, expected)
 		return revision.Metadata, err
+	}
+	if expected != nil {
+		return Metadata{}, ErrRevisionStorageUnavailable
 	}
 	if err := ValidateSlug(input.Project); err != nil {
 		return Metadata{}, fmt.Errorf("project: %w", err)

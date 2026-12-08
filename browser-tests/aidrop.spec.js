@@ -103,8 +103,8 @@ async function assertSource(pathname, body) {
 }
 
 async function artifactFrame(page) {
-  await page.locator('iframe[src*="/_aidrop/content/"]').waitFor();
-  const frame = page.frames().find((candidate) => candidate.url().includes('/_aidrop/content/'));
+  const iframe = await page.locator('iframe[title$=" published content"]').elementHandle();
+  const frame = await iframe.contentFrame();
   assert.ok(frame, 'artifact iframe should be attached');
   await frame.locator('body').waitFor();
   return frame;

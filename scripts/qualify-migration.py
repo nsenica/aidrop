@@ -162,11 +162,21 @@ def run(root, pre_policy, old, new, port):
         public_entry = request(port, "GET", "/_aidrop/content/fixture/site/", 200)
         assert metadata["page"]["modified_at"] != metadata["page"]["created_at"]
 
-    def verify_service():
+    def verify_service(revision_storage=False):
         assert json.loads(request(port, "GET", API, 200)) == ["empty", "fixture"]
         assert json.loads(request(port, "GET", f"{API}/empty/artifacts", 200)) == []
         for slug, (_, body) in publications.items():
-            assert json.loads(request(port, "GET", f"{ARTIFACTS}/{slug}", 200)) == metadata[slug]
+            actual = json.loads(request(port, "GET", f"{ARTIFACTS}/{slug}", 200))
+            if revision_storage:
+                artifact_id = actual.pop("artifact_id")
+                revision_id = actual.pop("revision_id")
+                assert actual.pop("source_sha256") == hashlib.sha256(body).hexdigest()
+                identity = json.loads(request(port, "GET", f"/_aidrop/meta/fixture/{slug}", 200))
+                assert identity == {"artifact_id": artifact_id, "latest_revision_id": revision_id}
+                pinned = f"/_aidrop/revisions/fixture/{slug}/{revision_id}"
+                assert request(port, "GET", f"{pinned}/source", 200) == body
+                request(port, "GET", f"{pinned}/preview/", 200)
+            assert actual == metadata[slug]
             assert request(port, "GET", f"{ARTIFACTS}/{slug}/source", 200) == body
             request(port, "GET", metadata[slug]["url"], 200)
         assert metadata["site"]["entry_point"] == "index.html"
@@ -236,7 +246,7 @@ def run(root, pre_policy, old, new, port):
     assert snapshot(upgraded) == upgraded_tree
     with serve(new, upgraded, port):
         verify_upload_policy()
-        verify_service()
+        verify_service(revision_storage=True)
         command(migrate, "already has a writer")
     assert snapshot(upgraded) == upgraded_tree
     print("PASS: old binary isolated, same-address cutover preserves all formats, URLs, metadata and empty project")
@@ -247,7 +257,7 @@ def run(root, pre_policy, old, new, port):
     restore(v2_backup, restored_v2)
     assert snapshot(restored_v2) == snapshot(upgraded)
     with serve(new, restored_v2, port):
-        verify_service()
+        verify_service(revision_storage=True)
 
     restore(legacy_backup, rolled_back)
     assert snapshot(rolled_back) == original_tree

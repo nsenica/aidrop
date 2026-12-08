@@ -62,6 +62,13 @@ func NewHandler(cfg config.Config, repository *storage.Repository) http.Handler 
 	mux.HandleFunc("GET /assets/mermaid.tiny.min.js", s.mermaidJavaScript)
 	mux.HandleFunc("GET /assets/plantuml-frame.html", s.plantUMLRenderer)
 	mux.HandleFunc("GET /assets/plantuml/{version}/{asset}", s.plantUMLAsset)
+	mux.HandleFunc("GET /_aidrop/meta/{project}/{artifact}", s.latestIdentity)
+	const revision = "/_aidrop/revisions/{project}/{artifact}/{revision}"
+	mux.HandleFunc("GET "+revision+"/preview/{$}", s.revisionPreview)
+	mux.HandleFunc("GET "+revision+"/source", s.revisionSource)
+	mux.HandleFunc("GET "+revision+"/files/{path...}", s.revisionFile)
+	mux.HandleFunc("GET "+revision+"/content/{path...}", s.revisionContent)
+	mux.HandleFunc("GET "+revision+"/review/{version}", s.revisionReview)
 	// Keep relative links inside the preview's internal path so ../ returns to site content.
 	mux.HandleFunc("/_aidrop/content/{project}/{artifact}/", s.publicArtifactContent)
 	mux.HandleFunc("/p/{project}/", s.publicProject)
@@ -273,7 +280,7 @@ func (s *server) manageArtifact(w http.ResponseWriter, r *http.Request) {
 			writeStorageError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, metadata)
+		writePublication(w, http.StatusOK, metadata)
 	case http.MethodDelete:
 		if err := s.repository.DeleteArtifact(project, artifact); err != nil {
 			writeStorageError(w, err)
@@ -286,6 +293,10 @@ func (s *server) manageArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) createArtifact(w http.ResponseWriter, r *http.Request, project, artifact string) {
+	if len(r.Header.Values("If-Match")) != 0 {
+		writeError(w, http.StatusBadRequest, "invalid_precondition", "If-Match is supported on PUT")
+		return
+	}
 	input, ok := readArtifactBody(w, r, project, artifact)
 	if !ok {
 		return
@@ -295,20 +306,24 @@ func (s *server) createArtifact(w http.ResponseWriter, r *http.Request, project,
 		writeStorageError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, metadata)
+	writePublication(w, http.StatusCreated, metadata)
 }
 
 func (s *server) replaceArtifact(w http.ResponseWriter, r *http.Request, project, artifact string) {
+	expected, ok := publicationPrecondition(w, r)
+	if !ok {
+		return
+	}
 	input, ok := readArtifactBody(w, r, project, artifact)
 	if !ok {
 		return
 	}
-	metadata, err := s.repository.Replace(input)
+	metadata, err := s.repository.ReplaceIfMatch(input, expected)
 	if err != nil {
 		writeStorageError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, metadata)
+	writePublication(w, http.StatusOK, metadata)
 }
 
 func (s *server) source(w http.ResponseWriter, r *http.Request) {
@@ -321,13 +336,19 @@ func (s *server) source(w http.ResponseWriter, r *http.Request) {
 		writeStorageError(w, err)
 		return
 	}
+	setRevisionHeaders(w, metadata, "source")
+	serveSource(w, source, r.Method == http.MethodHead)
+}
+
+func serveSource(w http.ResponseWriter, source []byte, head bool) {
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", "attachment")
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Length", strconv.FormatInt(metadata.Size, 10))
+	w.Header().Set("Content-Length", strconv.Itoa(len(source)))
 	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodHead {
+	if head {
 		return
 	}
 	_, _ = w.Write(source)
@@ -373,46 +394,11 @@ func (s *server) publicArtifact(w http.ResponseWriter, r *http.Request) {
 			writeStorageError(w, err)
 			return
 		}
-		if metadata.Format == storage.FormatMarkdown {
-			page, hasPlantUML, err := mdview.RenderPage(project, artifact, body)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "render_failed", "could not render Markdown artifact")
-				return
-			}
-			setPublicArtifactHeaders(w)
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			contentSecurityPolicy := "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-			if hasPlantUML {
-				contentSecurityPolicy += "; frame-src 'self'; img-src blob:"
-			}
-			w.Header().Set("Content-Security-Policy", contentSecurityPolicy)
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Content-Length", strconv.Itoa(len(page)))
-			w.WriteHeader(http.StatusOK)
-			if r.Method != http.MethodHead {
-				_, _ = w.Write(page)
-			}
-			return
+		if r.URL.Query().Get("_aidrop_content") == "1" && metadata.Format != storage.FormatMarkdown {
+			servePublicSiteFile(w, artifactEntryPoint(metadata), body, r.Method == http.MethodHead)
+		} else {
+			s.servePreview(w, r, metadata, body)
 		}
-		if metadata.Format != storage.FormatHTML && metadata.Format != storage.FormatZIP {
-			s.notFound(w, r)
-			return
-		}
-		if r.URL.Query().Get("_aidrop_content") != "1" {
-			page, err := renderArtifactViewer(project, artifact, publicArtifactContentPath(project, artifact))
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "render_failed", "could not render artifact viewer")
-				return
-			}
-			setPublicArtifactHeaders(w)
-			writeArtifactViewer(w, page, r.Method == http.MethodHead)
-			return
-		}
-		entryPoint := metadata.EntryPoint
-		if metadata.Format == storage.FormatHTML {
-			entryPoint = "index.html"
-		}
-		servePublicSiteFile(w, entryPoint, body, r.Method == http.MethodHead)
 		return
 	}
 	sitePath := strings.TrimPrefix(r.URL.Path, basePath)
@@ -451,31 +437,18 @@ func (s *server) publicArtifactContent(w http.ResponseWriter, r *http.Request) {
 		s.notFound(w, r)
 		return
 	}
-	metadata, err := s.repository.GetMetadata(project, artifact)
-	if err != nil {
-		writeStorageError(w, err)
-		return
-	}
-	if metadata.Format != storage.FormatHTML && metadata.Format != storage.FormatZIP {
-		s.notFound(w, r)
-		return
-	}
 	sitePath := strings.TrimPrefix(r.URL.Path, basePath)
 	if sitePath == "" {
-		_, contents, err := s.repository.GetPublicRoot(project, artifact)
+		metadata, contents, err := s.repository.GetPublicRoot(project, artifact)
 		if err != nil {
 			writeStorageError(w, err)
 			return
 		}
-		entryPoint := metadata.EntryPoint
-		if metadata.Format == storage.FormatHTML {
-			entryPoint = "index.html"
+		if metadata.Format != storage.FormatHTML && metadata.Format != storage.FormatZIP {
+			s.notFound(w, r)
+			return
 		}
-		servePublicSiteFile(w, entryPoint, contents, r.Method == http.MethodHead)
-		return
-	}
-	if metadata.Format != storage.FormatZIP {
-		s.notFound(w, r)
+		servePublicSiteFile(w, artifactEntryPoint(metadata), contents, r.Method == http.MethodHead)
 		return
 	}
 	if strings.HasSuffix(sitePath, "/") {
@@ -573,10 +546,15 @@ func writePayloadTooLarge(w http.ResponseWriter, label string) {
 }
 
 func serveSiteFile(w http.ResponseWriter, sitePath string, contents []byte, head bool) {
-	serveSiteFileHeadAware(w, sitePath, contents, head)
+	w.Header().Set("Cache-Control", "no-store")
+	serveSiteFileWithPolicy(w, sitePath, contents, head, false, false)
 }
 
 func servePublicSiteFile(w http.ResponseWriter, sitePath string, contents []byte, head bool) {
+	servePreviewFile(w, sitePath, contents, head, false)
+}
+
+func servePreviewFile(w http.ResponseWriter, sitePath string, contents []byte, head, pinned bool) {
 	setPublicArtifactHeaders(w)
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	allowTopNavigation := false
@@ -584,20 +562,19 @@ func servePublicSiteFile(w http.ResponseWriter, sitePath string, contents []byte
 		contents = injectPublicArtifactNavigation(contents)
 		allowTopNavigation = true
 	}
-	serveSiteFileHeadAwareWithNavigation(w, sitePath, contents, head, allowTopNavigation)
-}
-
-func serveSiteFileHeadAware(w http.ResponseWriter, sitePath string, contents []byte, head bool) {
-	serveSiteFileHeadAwareWithNavigation(w, sitePath, contents, head, false)
+	serveSiteFileWithPolicy(w, sitePath, contents, head, allowTopNavigation, pinned)
 }
 
 // Keep MIME handling and document isolation shared by public, embedded, and
 // extracted files; revision routes should use this policy as well.
-func serveSiteFileHeadAwareWithNavigation(w http.ResponseWriter, sitePath string, contents []byte, head, allowTopNavigation bool) {
+func serveSiteFileWithPolicy(w http.ResponseWriter, sitePath string, contents []byte, head, allowTopNavigation, pinned bool) {
 	contentType := contentTypeForSitePath(sitePath)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if policy := sandboxPolicyForContentType(contentType, allowTopNavigation); policy != "" {
+		if pinned && isHTMLPath(sitePath) {
+			policy += "; base-uri 'none'"
+		}
 		w.Header().Set("Content-Security-Policy", policy)
 	}
 	if contentType == "application/octet-stream" {
@@ -705,7 +682,10 @@ func isHTMLPath(sitePath string) bool {
 
 func writeStorageError(w http.ResponseWriter, err error) {
 	var deletion *storage.UncertainDeletionError
+	var publication *storage.UncertainPublicationError
 	switch {
+	case errors.As(err, &publication):
+		writeJSON(w, http.StatusInternalServerError, publicationUncertainty(publication))
 	case errors.As(err, &deletion):
 		writeJSON(w, http.StatusInternalServerError, deletionUncertainty(deletion))
 	case errors.Is(err, storage.ErrInvalidSlug):
@@ -722,6 +702,10 @@ func writeStorageError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "conflict", "artifact already exists")
 	case errors.Is(err, storage.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+	case errors.Is(err, storage.ErrRevisionPrecondition):
+		writeError(w, http.StatusPreconditionFailed, "revision_precondition_failed", "latest revision does not match the publication precondition")
+	case errors.Is(err, storage.ErrRevisionStorageUnavailable):
+		writeError(w, http.StatusNotImplemented, "revision_storage_unavailable", "revision storage is unavailable")
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 	}

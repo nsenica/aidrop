@@ -92,7 +92,7 @@ func (r *Repository) planCatalogRecovery() ([]revisionRecovery, error) {
 func appendDeletionRecovery(plan []revisionRecovery, dir string, entries []os.DirEntry) []revisionRecovery {
 	batch := revisionCleanupBatch{dir: dir}
 	for _, entry := range entries {
-		if id, ok := strings.CutPrefix(entry.Name(), deletionPrefix); ok && validRevisionStorageID(id) && entry.IsDir() {
+		if id, ok := strings.CutPrefix(entry.Name(), deletionPrefix); ok && ValidRevisionID(id) && entry.IsDir() {
 			batch.names = append(batch.names, entry.Name())
 		}
 	}
@@ -134,7 +134,7 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if id, ok := strings.CutPrefix(name, revisionStagePrefix); ok && validRevisionStorageID(id) && entry.Type().IsRegular() {
+		if id, ok := strings.CutPrefix(name, revisionStagePrefix); ok && ValidRevisionID(id) && entry.Type().IsRegular() {
 			if _, committed := retained[id]; unbound && committed {
 				return recovery, fmt.Errorf("%w: unbound index selects staged revision %s", ErrCorrupt, id)
 			}
@@ -214,13 +214,13 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 
 func recoveryCandidateID(directory string, entry os.DirEntry) (string, bool) {
 	if directory == revisionsDirectory {
-		if validRevisionStorageID(entry.Name()) {
+		if ValidRevisionID(entry.Name()) {
 			return entry.Name(), entry.IsDir()
 		}
 		return "", false
 	}
 	id, ok := strings.CutSuffix(entry.Name(), ".json")
-	if ok && validRevisionStorageID(id) {
+	if ok && ValidRevisionID(id) {
 		return id, entry.Type().IsRegular()
 	}
 	return "", false

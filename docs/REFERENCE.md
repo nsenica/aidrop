@@ -82,7 +82,8 @@ curl -fsS -H "Authorization: Bearer $AIDROP_BEARER_TOKEN" \
 ```
 
 Replace `demo` and `homepage` with lowercase kebab-case slugs. The public view
-is unauthenticated; management and source routes require the bearer token.
+is unauthenticated. Management routes, including the latest source route under
+`/api/v1`, require the bearer token.
 
 ### Sharing published artifact URLs
 
@@ -99,6 +100,88 @@ const shareURL = new URL(result.url, aidropBaseURL).toString();
 
 For `result.url === "/p/demo/homepage/"`, this produces
 `https://aidrop.example/p/demo/homepage/`.
+
+## Public revisions and update checks
+
+`/p/{project}/{artifact}/` remains the latest preview. An HTML or ZIP viewer
+opened at that URL selects one revision for its iframe. Publishing again does
+not switch the open viewer. Use **Link to this revision** in the HTML or ZIP
+viewer, or construct the preview URL from the publication's `revision_id`.
+Unqualified direct file and embedded URLs remain latest aliases for existing
+clients. A clicked cross-artifact `/p/` link leaves the current viewer and
+opens the destination's latest preview.
+
+All retained revisions are public without accounts until explicit artifact
+or project deletion. Publishing new content leaves the existing history
+reachable. `noindex` and opaque IDs do not make a publication private.
+Deleting and creating a new artifact at the same slugs issues a new artifact
+ID and revision ID. The old pinned URLs return 404, including after slug
+reuse. Previously downloaded bytes and backups have their own retention.
+
+For the following public GET and HEAD routes, let `R` be
+`/_aidrop/revisions/{project}/{artifact}/{revision_id}`.
+
+| Route | Result |
+| --- | --- |
+| `R/preview/` | Revision viewer for HTML/ZIP or the rendered Markdown page |
+| `R/source` | Exact upload as a sandboxed attachment, including the original ZIP archive |
+| `R/files/{path}` | Exact extracted ZIP file with the same MIME and sandbox-or-download policy as management file reads |
+| `R/content/` and `R/content/{path}` | HTML/ZIP preview document and ZIP assets. A path ending in `/` selects that directory's `index.html` |
+| `R/review/stored-projection-v1` | Reserved revision-bound review representation. Returns `501 review_unavailable` for a retained revision until a projection adapter is supplied |
+
+Unknown revisions, files and transformation versions return 404. Supported
+relative ZIP URLs, including nested links, module imports and assets, resolve
+inside the selected revision. Root-relative, origin-absolute, and remote URLs
+are outside revision pinning and can leave the revision. The preview does
+not rewrite them into ZIP paths. A publisher's HTML `<base>` URL is disabled
+in the pinned response. To keep a ZIP self-contained, use relative URLs
+that stay within the extracted site.
+
+Pinned responses send `Cache-Control: no-store`. Successful responses identify
+the artifact and revision in `X-AI-Drop-Artifact-ID` and
+`X-AI-Drop-Revision-ID`. `X-AI-Drop-Source-SHA256` hashes the upload.
+`X-AI-Drop-Representation` distinguishes the exact `source` and `file` from
+`viewer-v1`, `html-preview-v1` and `markdown-preview-v1`. ZIP file and document
+responses carry `X-AI-Drop-File-SHA256` for the stored entry. HTML preview
+responses include the existing navigation bridge, so their body differs
+from the bytes identified by the digest. The stored projection route
+identifies its version and source
+revision on an unavailable response and never substitutes raw or latest bytes.
+
+`GET /_aidrop/meta/{project}/{artifact}` returns just `artifact_id` and
+`latest_revision_id`. The service reads only the committed head. The
+response has `Cache-Control: public, no-cache` and a strong ETag containing
+the quoted revision ID. Revalidate with `If-None-Match` to receive an empty
+`304 Not Modified` when the revision still matches. A missing artifact
+returns 404. Preview and source requests still use `no-store`.
+
+### Conditional publication and uncertain outcomes
+
+The REST metadata, publication and list results and the corresponding MCP
+results add `artifact_id`, `revision_id`, and `source_sha256` to the existing
+fields. Management REST GET, POST and PUT return the revision ETag. Pass that
+tag or the public metadata tag in `If-Match` on PUT to require the same
+latest revision. Multiple tags match any listed strong tag. `If-Match: *`
+requires an existing artifact. A mismatch returns
+`412 revision_precondition_failed` without appending a revision. The MCP
+`update_artifact` tool accepts the unquoted `expected_revision_id` and
+reports the same error code. If a ZIP or large text update requires REST,
+the handoff carries the matching `if_match_header` to send on PUT.
+Clients that omit the precondition continue to update serially, and the last
+committed update becomes latest. A successful publication always allocates a
+new revision ID, even when the bytes are identical.
+
+A storage error during the head switch can return HTTP 500 or an MCP tool
+error with code `publication_uncertain` and an `operation_id` containing the
+proposed revision ID. Before retrying, pause mutations to the target and
+reconcile after recovery if durability was uncertain. Compare the artifact ID
+with the identity you intended to update. Read the operation ID at
+`R/source` and verify its digest against the input. This checks committed
+membership even if a different publication is already latest. If the ID is
+absent after recovery, account for any deletion or slug reuse before deciding
+whether to retry. A lost HTTP response may leave no operation ID and an equal
+digest alone cannot identify a particular attempt. A retry is a new
+publication with a new revision ID.
 
 ## Markdown API
 
@@ -262,7 +345,8 @@ Requests with an `Origin` header must either use a same-origin loopback address
 or match an exact Origin in `AIDROP_ALLOWED_ORIGINS`. Native clients may omit
 `Origin`. The same allowlist controls browser access to MCP and the REST
 management API. REST preflights allow `GET`, `POST`, `PUT`, and `DELETE` with
-`Authorization` and `Content-Type`; MCP preflights allow Streamable HTTP `GET`
+`Authorization`, `Content-Type` and `If-Match`. REST exposes the `ETag`
+response header to allowed Origins. MCP preflights allow Streamable HTTP `GET`
 and `POST` with the protocol version header. Actual REST requests still require
 the bearer token; CORS does not provide authentication.
 
@@ -462,8 +546,7 @@ This keeps published content isolated from the AI Drop management origin;
 pages that require same-origin browser APIs will not work as ordinary
 unrestricted sites.
 
-An artifact slug names one current payload. PUT replaces that payload while
-keeping its public URL and creation time; the service does not retain prior
-revisions. A future versioning feature could add immutable revision identifiers
-and a revision listing while keeping the current stable URL as an alias, but no
-history or rollback is available today.
+An artifact slug names one current publication. PUT advances latest and keeps
+the stable public URL and creation time. See [Public revisions and update
+checks](#public-revisions-and-update-checks) for retained history and opt-in
+publication preconditions.

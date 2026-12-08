@@ -69,15 +69,20 @@ require a revision ID and return an error for an unknown revision. ZIP file
 reads require manifest membership, and source and file reads check the size
 and SHA-256 of returned bytes. Metadata reads can inspect the manifest without
 opening those files.
-Latest storage adapters retain the legacy metadata and byte return types.
+Latest storage adapters retain the legacy byte return types and add publication
+identity to v2 metadata.
 `CreateRevision` and `ReplaceRevision` return the transaction's own identity
 at success so a concurrent write cannot change the result being reported.
 
 Reads copy the bytes before releasing their locks and returning to the caller.
-REST/MCP serialize their results after storage returns. The planned public
-revision routes expose retained history until explicit deletion. Anyone with
-a revision URL can read it regardless of `noindex`. Decide whether an upload
-can remain publicly readable before publishing it.
+REST/MCP serialize their results after storage returns. An optional write
+precondition compares the expected revision with the committed head while the
+artifact write lock is held, before the transaction stages any files.
+The [public metadata route](REFERENCE.md#public-revisions-and-update-checks)
+validates the head fields without reading the revision index, manifest or
+payload. Pinned reads still verify index membership and manifest identity.
+The public revision routes expose retained history until explicit deletion.
+Anyone with a revision URL can read it regardless of `noindex`.
 
 ## Failure and recovery boundaries
 

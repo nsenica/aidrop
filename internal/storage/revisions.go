@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -38,15 +39,13 @@ var (
 	ErrVolumeInUse                = errors.New("v2 volume already has a writer")
 	ErrClosed                     = errors.New("repository is closed")
 	ErrRevisionStorageUnavailable = errors.New("repository does not use v2 revision storage")
+	ErrRevisionPrecondition       = errors.New("latest revision does not match the publication precondition")
 )
 
 // Revision describes a committed publication. Files are keyed by normalized ZIP site path.
 type Revision struct {
 	Metadata
-	ArtifactID   string                  `json:"artifact_id"`
-	RevisionID   string                  `json:"revision_id"`
-	SourceSHA256 string                  `json:"source_sha256"`
-	Files        map[string]RevisionFile `json:"files,omitempty"`
+	Files map[string]RevisionFile `json:"files,omitempty"`
 }
 
 type RevisionFile struct {
@@ -75,6 +74,12 @@ type revisionHead struct {
 	IndexSHA256 string `json:"index_sha256"`
 }
 
+// LatestIdentity is the public identity recorded in the committed head.
+type LatestIdentity struct {
+	ArtifactID       string `json:"artifact_id"`
+	LatestRevisionID string `json:"latest_revision_id"`
+}
+
 type revisionIndex struct {
 	ArtifactID string   `json:"artifact_id"`
 	IDs        []string `json:"revision_ids"`
@@ -93,15 +98,15 @@ func (r *Repository) Close() error {
 
 // CreateRevision publishes a new artifact and returns the identity committed by this call.
 func (r *Repository) CreateRevision(input NewArtifact) (Revision, error) {
-	return r.publishRevision(input, false)
+	return r.publishRevision(input, false, nil)
 }
 
 // ReplaceRevision appends a publication to an existing artifact.
 func (r *Repository) ReplaceRevision(input NewArtifact) (Revision, error) {
-	return r.publishRevision(input, true)
+	return r.publishRevision(input, true, nil)
 }
 
-func (r *Repository) publishRevision(input NewArtifact, replace bool) (Revision, error) {
+func (r *Repository) publishRevision(input NewArtifact, replace bool, expected []string) (Revision, error) {
 	if r.volume == nil {
 		return Revision{}, ErrRevisionStorageUnavailable
 	}
@@ -117,6 +122,11 @@ func (r *Repository) publishRevision(input NewArtifact, replace bool) (Revision,
 	projectDir := filepath.Join(r.projectsDir, input.Project)
 	artifactDir := filepath.Join(projectDir, input.Artifact)
 	head, index, err := r.readRevisionIndex(input.Project, input.Artifact)
+	if expected != nil {
+		if errors.Is(err, ErrNotFound) || (err == nil && !slices.Contains(expected, head.Latest) && !slices.Contains(expected, "*")) {
+			return Revision{}, ErrRevisionPrecondition
+		}
+	}
 	if replace && err != nil {
 		return Revision{}, err
 	}
@@ -171,9 +181,10 @@ func newRevision(metadata Metadata, artifactID string, input NewArtifact) (Revis
 	if err != nil {
 		return Revision{}, err
 	}
-	revision := Revision{
-		Metadata: metadata, ArtifactID: artifactID, RevisionID: id, SourceSHA256: sha256Hex(input.Source),
-	}
+	metadata.ArtifactID = artifactID
+	metadata.RevisionID = id
+	metadata.SourceSHA256 = sha256Hex(input.Source)
+	revision := Revision{Metadata: metadata}
 	if input.Format == FormatZIP {
 		revision.Files = describeSite(input.SiteFiles)
 	}

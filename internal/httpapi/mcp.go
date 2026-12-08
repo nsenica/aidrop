@@ -25,6 +25,11 @@ type publishArtifactInput struct {
 	Source   string `json:"source" jsonschema:"raw UTF-8 HTML or Markdown body, at most 1 MiB"`
 }
 
+type updateArtifactInput struct {
+	publishArtifactInput
+	ExpectedRevisionID *string `json:"expected_revision_id,omitempty" jsonschema:"optional revision ID that must still be latest"`
+}
+
 type artifactInput struct {
 	Project  string `json:"project" jsonschema:"project slug"`
 	Artifact string `json:"artifact" jsonschema:"artifact slug"`
@@ -108,15 +113,15 @@ func registerMCPTools(server *mcp.Server, repository *storage.Repository) {
 		Title:       "Publish artifact",
 		Description: "Create an HTML or Markdown artifact with a stable public URL. Publishing the first artifact for a project slug creates that project; use the same project slug and a different artifact slug to add pages. There is no separate create_project tool. Text bodies up to 1 MiB can be sent inline. Upload ZIP or larger bodies through the authenticated REST route returned by this tool.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, input publishArtifactInput) (*mcp.CallToolResult, any, error) {
-		return publishMCPArtifact(repository, input, false)
+		return publishMCPArtifact(repository, input, false, nil)
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "update_artifact",
 		Title:       "Update artifact",
 		Description: "Replace an existing HTML or Markdown artifact while preserving its public URL and creation time. Text bodies up to 1 MiB can be sent inline; use the authenticated REST route for ZIP or larger bodies.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, input publishArtifactInput) (*mcp.CallToolResult, any, error) {
-		return publishMCPArtifact(repository, input, true)
+	}, func(_ context.Context, _ *mcp.CallToolRequest, input updateArtifactInput) (*mcp.CallToolResult, any, error) {
+		return publishMCPArtifact(repository, input.publishArtifactInput, true, input.ExpectedRevisionID)
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
@@ -236,7 +241,7 @@ func registerMCPTools(server *mcp.Server, repository *storage.Repository) {
 	})
 }
 
-func publishMCPArtifact(repository *storage.Repository, input publishArtifactInput, replace bool) (*mcp.CallToolResult, any, error) {
+func publishMCPArtifact(repository *storage.Repository, input publishArtifactInput, replace bool, expectedRevisionID *string) (*mcp.CallToolResult, any, error) {
 	if err := storage.ValidateSlug(input.Project); err != nil {
 		return toolStorageError(err), nil, nil
 	}
@@ -244,8 +249,15 @@ func publishMCPArtifact(repository *storage.Repository, input publishArtifactInp
 		return toolStorageError(err), nil, nil
 	}
 	format := storage.Format(input.Format)
+	var expected []string
+	if expectedRevisionID != nil {
+		if !storage.ValidRevisionID(*expectedRevisionID) {
+			return toolError("invalid_precondition", "expected_revision_id must be a canonical revision ID."), nil, nil
+		}
+		expected = []string{*expectedRevisionID}
+	}
 	if format == storage.FormatZIP {
-		return mcpHandoffError("rest_handoff_required", "ZIP uploads must use the authenticated REST route.", uploadHandoff(input.Project, input.Artifact, format, replace)), nil, nil
+		return mcpHandoffError("rest_handoff_required", "ZIP uploads must use the authenticated REST route.", uploadHandoff(input.Project, input.Artifact, format, replace, expectedRevisionID)), nil, nil
 	}
 	if format != storage.FormatHTML && format != storage.FormatMarkdown {
 		return toolStorageError(storage.ErrInvalidFormat), nil, nil
@@ -254,7 +266,7 @@ func publishMCPArtifact(repository *storage.Repository, input publishArtifactInp
 		return toolError("empty_payload", "Artifact source must not be empty."), nil, nil
 	}
 	if len(input.Source) > maxMCPInlineBytes {
-		return mcpHandoffError("rest_handoff_required", "Text bodies larger than 1 MiB must use the authenticated REST route.", uploadHandoff(input.Project, input.Artifact, format, replace)), nil, nil
+		return mcpHandoffError("rest_handoff_required", "Text bodies larger than 1 MiB must use the authenticated REST route.", uploadHandoff(input.Project, input.Artifact, format, replace, expectedRevisionID)), nil, nil
 	}
 	if format == storage.FormatMarkdown && !utf8.ValidString(input.Source) {
 		return toolError("invalid_markdown", "Markdown source must be valid UTF-8."), nil, nil
@@ -268,7 +280,7 @@ func publishMCPArtifact(repository *storage.Repository, input publishArtifactInp
 	var metadata storage.Metadata
 	var err error
 	if replace {
-		metadata, err = repository.Replace(inputArtifact)
+		metadata, err = repository.ReplaceIfMatch(inputArtifact, expected)
 	} else {
 		metadata, err = repository.Create(inputArtifact)
 	}
@@ -320,7 +332,11 @@ func mcpStructuredError(message string, errorValue any, handoff map[string]any) 
 
 func toolStorageError(err error) *mcp.CallToolResult {
 	var deletion *storage.UncertainDeletionError
+	var publication *storage.UncertainPublicationError
 	switch {
+	case errors.As(err, &publication):
+		response := publicationUncertainty(publication)
+		return mcpStructuredError(response.Message, response, nil)
 	case errors.As(err, &deletion):
 		response := deletionUncertainty(deletion)
 		return mcpStructuredError(response.Message, response, nil)
@@ -338,6 +354,10 @@ func toolStorageError(err error) *mcp.CallToolResult {
 		return toolError("conflict", "An artifact with that project and artifact slug already exists.")
 	case errors.Is(err, storage.ErrNotFound):
 		return toolError("not_found", "The requested project, artifact, or file was not found.")
+	case errors.Is(err, storage.ErrRevisionPrecondition):
+		return toolError("revision_precondition_failed", "The latest revision does not match the publication precondition.")
+	case errors.Is(err, storage.ErrRevisionStorageUnavailable):
+		return toolError("revision_storage_unavailable", "Revision storage is unavailable.")
 	case errors.Is(err, storage.ErrCorrupt):
 		return toolError("corrupt_artifact", "Stored artifact data is unavailable or corrupt.")
 	default:
@@ -349,12 +369,16 @@ func sourceHandoff(project, artifact string) map[string]any {
 	return restHandoff(http.MethodGet, artifactBasePath(project, artifact)+"/source", "application/octet-stream")
 }
 
-func uploadHandoff(project, artifact string, format storage.Format, replace bool) map[string]any {
+func uploadHandoff(project, artifact string, format storage.Format, replace bool, expectedRevisionID *string) map[string]any {
 	method := http.MethodPost
 	if replace {
 		method = http.MethodPut
 	}
-	return restHandoff(method, artifactBasePath(project, artifact), string(format))
+	handoff := restHandoff(method, artifactBasePath(project, artifact), string(format))
+	if expectedRevisionID != nil {
+		handoff["if_match_header"] = "If-Match: " + revisionETag(*expectedRevisionID)
+	}
+	return handoff
 }
 
 func fileHandoff(project, artifact, sitePath string) map[string]any {

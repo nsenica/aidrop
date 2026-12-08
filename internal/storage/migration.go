@@ -286,6 +286,7 @@ func (r *Repository) importLegacyPublication(artifact legacyArtifact, input NewA
 func sameLegacyMetadata(a, b Metadata) bool {
 	a.CreatedAt, b.CreatedAt = a.CreatedAt.UTC(), b.CreatedAt.UTC()
 	a.ModifiedAt, b.ModifiedAt = a.ModifiedAt.UTC(), b.ModifiedAt.UTC()
+	a.ArtifactID, a.RevisionID, a.SourceSHA256 = "", "", ""
 	return a == b
 }
 

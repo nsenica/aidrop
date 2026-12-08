@@ -6,7 +6,9 @@ import (
 )
 
 func TestArtifactViewerEscapesLabelsAndFramesPublishedContent(t *testing.T) {
-	page, err := renderArtifactViewer("demo&team", "report<draft>", "/_aidrop/content/demo/report/")
+	page, err := renderArtifactViewer(artifactViewerData{
+		Project: "demo&team", Artifact: "report<draft>", ContentURL: "/_aidrop/content/demo/report/",
+	})
 	if err != nil {
 		t.Fatalf("renderArtifactViewer: %v", err)
 	}

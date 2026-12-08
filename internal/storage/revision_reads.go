@@ -12,6 +12,20 @@ import (
 	"strings"
 )
 
+// GetLatestIdentity reads only the authoritative head under the artifact lock.
+func (r *Repository) GetLatestIdentity(project, artifact string) (LatestIdentity, error) {
+	if r.volume == nil {
+		return LatestIdentity{}, ErrRevisionStorageUnavailable
+	}
+	if err := validateRevisionSlugs(project, artifact); err != nil {
+		return LatestIdentity{}, err
+	}
+	unlock := r.lockArtifact(project, artifact, false)
+	defer unlock()
+	head, err := r.readRevisionHead(project, artifact)
+	return LatestIdentity{ArtifactID: head.ArtifactID, LatestRevisionID: head.Latest}, err
+}
+
 // ListRevisionIDs returns committed revision IDs in publication order.
 func (r *Repository) ListRevisionIDs(project, artifact string) ([]string, error) {
 	if r.volume == nil {
@@ -79,22 +93,29 @@ func (r *Repository) GetRevisionPublicRoot(project, artifact, revisionID string)
 
 // GetRevisionSiteFile returns an extracted file from one committed ZIP revision.
 func (r *Repository) GetRevisionSiteFile(project, artifact, revisionID, sitePath string) ([]byte, error) {
+	_, contents, err := r.ReadRevisionSiteFile(project, artifact, revisionID, sitePath)
+	return contents, err
+}
+
+// ReadRevisionSiteFile returns the verified file and its owning revision.
+func (r *Repository) ReadRevisionSiteFile(project, artifact, revisionID, sitePath string) (Revision, []byte, error) {
 	if err := ValidateSitePath(sitePath); err != nil {
-		return nil, err
+		return Revision{}, nil, err
 	}
 	unlock, err := r.lockPinnedRevision(project, artifact, revisionID)
 	if err != nil {
-		return nil, err
+		return Revision{}, nil, err
 	}
 	defer unlock()
 	record, err := r.readRevisionRecord(project, artifact, revisionID)
 	if err != nil {
-		return nil, err
+		return Revision{}, nil, err
 	}
 	if record.Format != FormatZIP {
-		return nil, fmt.Errorf("%w: revision is not a ZIP site", ErrNotFound)
+		return Revision{}, nil, fmt.Errorf("%w: revision is not a ZIP site", ErrNotFound)
 	}
-	return r.readSiteFileLocked(project, artifact, record, sitePath)
+	contents, err := r.readSiteFileLocked(project, artifact, record, sitePath)
+	return *record.revision, contents, err
 }
 
 func (r *Repository) lockPinnedRevision(project, artifact, revisionID string) (func(), error) {
@@ -104,7 +125,7 @@ func (r *Repository) lockPinnedRevision(project, artifact, revisionID string) (f
 	if err := validateRevisionSlugs(project, artifact); err != nil {
 		return nil, err
 	}
-	if !validRevisionStorageID(revisionID) {
+	if !ValidRevisionID(revisionID) {
 		return nil, ErrNotFound
 	}
 	return r.lockArtifact(project, artifact, false), nil
@@ -135,15 +156,15 @@ func (r *Repository) readRevisionRecord(project, artifact, revisionID string) (m
 	return r.readRevisionManifest(project, artifact, head, revisionID)
 }
 
-func (r *Repository) readRevisionIndex(project, artifact string) (revisionHead, revisionIndex, error) {
+func (r *Repository) readRevisionHead(project, artifact string) (revisionHead, error) {
 	if r.closed {
-		return revisionHead{}, revisionIndex{}, ErrClosed
+		return revisionHead{}, ErrClosed
 	}
 	projectDir := filepath.Join(r.projectsDir, project)
 	artifactDir := filepath.Join(projectDir, artifact)
 	for _, dir := range []string{projectDir, artifactDir} {
 		if err := inspectRevisionDirectory(dir); err != nil {
-			return revisionHead{}, revisionIndex{}, err
+			return revisionHead{}, err
 		}
 	}
 	var storedHead struct {
@@ -154,19 +175,27 @@ func (r *Repository) readRevisionIndex(project, artifact string) (revisionHead, 
 		if errors.Is(err, fs.ErrNotExist) {
 			err = fmt.Errorf("%w: %s/%s", ErrNotFound, project, artifact)
 		}
-		return revisionHead{}, revisionIndex{}, err
+		return revisionHead{}, err
 	}
 	head := storedHead.revisionHead
-	if !validRevisionStorageID(head.ArtifactID) || !validRevisionStorageID(head.Latest) {
-		return revisionHead{}, revisionIndex{}, fmt.Errorf("%w: invalid revision head", ErrCorrupt)
+	if !ValidRevisionID(head.ArtifactID) || !ValidRevisionID(head.Latest) {
+		return revisionHead{}, fmt.Errorf("%w: invalid revision head", ErrCorrupt)
 	}
 	// Only an absent digest denotes a P02 head. A present field must be valid.
 	if storedHead.IndexDigest != nil {
 		if err := json.Unmarshal(storedHead.IndexDigest, &head.IndexSHA256); err != nil || !validSHA256(head.IndexSHA256) {
-			return revisionHead{}, revisionIndex{}, fmt.Errorf("%w: invalid selected index digest in revision head", ErrCorrupt)
+			return revisionHead{}, fmt.Errorf("%w: invalid selected index digest in revision head", ErrCorrupt)
 		}
 	}
-	indexDir := filepath.Join(artifactDir, revisionIndexesDir)
+	return head, nil
+}
+
+func (r *Repository) readRevisionIndex(project, artifact string) (revisionHead, revisionIndex, error) {
+	head, err := r.readRevisionHead(project, artifact)
+	if err != nil {
+		return revisionHead{}, revisionIndex{}, err
+	}
+	indexDir := filepath.Join(r.projectsDir, project, artifact, revisionIndexesDir)
 	if err := requireRevisionDirectory(indexDir); err != nil {
 		return revisionHead{}, revisionIndex{}, err
 	}
@@ -193,7 +222,7 @@ func validateRevisionIndex(head revisionHead, index revisionIndex) error {
 	}
 	seen := make(map[string]struct{}, len(index.IDs))
 	for _, id := range index.IDs {
-		if !validRevisionStorageID(id) {
+		if !ValidRevisionID(id) {
 			return fmt.Errorf("%w: invalid revision ID in index", ErrCorrupt)
 		}
 		if _, exists := seen[id]; exists {
@@ -204,7 +233,8 @@ func validateRevisionIndex(head revisionHead, index revisionIndex) error {
 	return nil
 }
 
-func validRevisionStorageID(id string) bool {
+// ValidRevisionID reports whether id has the canonical revision ID syntax.
+func ValidRevisionID(id string) bool {
 	return validPayloadID(id) && id == strings.ToLower(id)
 }
 

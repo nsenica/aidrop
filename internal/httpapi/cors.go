@@ -12,14 +12,16 @@ type corsPolicy struct {
 	methodSet map[string]struct{}
 	headers   string
 	headerSet map[string]struct{}
+	expose    string
 }
 
 var (
 	managementCORS = corsPolicy{
 		methods:   "GET, POST, PUT, DELETE",
 		methodSet: tokenSet(http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete),
-		headers:   "Authorization, Content-Type",
-		headerSet: tokenSet("authorization", "content-type"),
+		headers:   "Authorization, Content-Type, If-Match",
+		headerSet: tokenSet("authorization", "content-type", "if-match"),
+		expose:    "ETag",
 	}
 	mcpCORS = corsPolicy{
 		methods:   "GET, POST",
@@ -63,6 +65,9 @@ func (s *server) withCORS(next http.Handler, policy corsPolicy) http.Handler {
 			return
 		}
 		w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+		if policy.expose != "" {
+			w.Header().Set("Access-Control-Expose-Headers", policy.expose)
+		}
 		addVary(w.Header(), "Origin")
 		if r.Method != http.MethodOptions || r.Header.Get("Access-Control-Request-Method") == "" {
 			next.ServeHTTP(w, r)
