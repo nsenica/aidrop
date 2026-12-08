@@ -1,13 +1,18 @@
 # Revision storage development contract
 
-`storage.OpenV2` implements publication, recovery and deletion on disposable
-v2 volumes. The service opens legacy storage under `<data-dir>/projects`
-pending offline migration in AID-26.4. AID-26.5 owns public revision URLs
-and revision identity in REST and MCP.
+The service opens v2 storage with `storage.OpenV2`. Upgrade a legacy volume
+using the [offline upgrade and rollback runbook](VOLUME_UPGRADE.md). AID-26.5
+owns public revision URLs and revision identity in REST and MCP.
 
 ## Namespace and ownership
 
-An existing local data directory contains the separate v2 namespace.
+The top-level `projects` file stores the v2 schema version and readiness. It
+also blocks the old service opener, which requires a directory there. Before
+recovery, startup verifies the marker and requires a complete catalog. The
+migration records the stopped legacy catalog digest in the marker and
+publishes the ready state only after the imported catalog is durable and
+verified. Keep the schema file and the separate v2 namespace together in all
+backups and mounts.
 
 ```text
 v2/projects/<project>/<artifact>/
@@ -26,9 +31,9 @@ Deleted namespaces move to a sibling `.delete-<operation-id>` directory
 inside `projects/` for a project or inside the project for an artifact.
 
 The repository takes a nonblocking exclusive advisory lock on the stable
-`v2` directory before opening and validating the catalog. A second opener
-gets `ErrVolumeInUse`. Keep the namespace and its directory inode in place
-while it is open. The lock is for cooperating processes on a local filesystem.
+data directory before reading the schema or validating the catalog. A second
+v2 opener or migration gets `ErrVolumeInUse`. Keep the mounted data
+directory and its inode in place while it is open. The lock is for cooperating processes on a local filesystem.
 `Close` waits for in-flight calls before releasing ownership. The catalog
 lock is always taken before an artifact lock. Artifact operations use shared
 catalog ownership, and catalog scans take exclusive ownership. A holder can

@@ -80,56 +80,6 @@ type revisionIndex struct {
 	IDs        []string `json:"revision_ids"`
 }
 
-// OpenV2 prepares v2 storage under an existing local volume directory. The
-// service uses Open until migration qualifies this storage.
-func OpenV2(dataDir string) (*Repository, error) {
-	return openV2(dataDir, nil)
-}
-
-func openV2(dataDir string, failpoint func(string) error) (*Repository, error) {
-	if dataDir == "" {
-		return nil, errors.New("data directory must not be empty")
-	}
-	root := filepath.Join(dataDir, "v2")
-	if err := makeRevisionDirectory(root); err != nil {
-		return nil, fmt.Errorf("prepare v2 namespace: %w", err)
-	}
-	volume, err := os.Open(root)
-	if err != nil {
-		return nil, fmt.Errorf("open v2 namespace: %w", err)
-	}
-	if err := lockRevisionVolume(volume); err != nil {
-		_ = volume.Close()
-		return nil, fmt.Errorf("lock v2 namespace: %w", err)
-	}
-
-	r := &Repository{
-		projectsDir: filepath.Join(root, "projects"),
-		locks:       make(map[string]*artifactLock),
-		failpoint:   failpoint,
-		volume:      volume,
-	}
-	if err := r.openRevisionCatalog(dataDir); err != nil {
-		_ = r.Close()
-		return nil, fmt.Errorf("open v2 catalog: %w", err)
-	}
-	return r, nil
-}
-
-func (r *Repository) openRevisionCatalog(dataDir string) error {
-	if err := makeRevisionDirectory(r.projectsDir); err != nil {
-		return err
-	}
-	// The catalog and its parent must be durable before a publication can succeed.
-	if err := syncDirectory(r.volume.Name()); err != nil {
-		return err
-	}
-	if err := syncDirectory(dataDir); err != nil {
-		return err
-	}
-	return r.recoverRevisions()
-}
-
 // Close waits for in-flight storage calls and releases v2 volume ownership.
 func (r *Repository) Close() error {
 	r.catalogMu.Lock()
@@ -204,25 +154,38 @@ func (r *Repository) publishRevision(input NewArtifact, replace bool) (Revision,
 	metadata.Size = int64(len(input.Source))
 	metadata.EntryPoint = input.EntryPoint
 
+	revision, err := newRevision(metadata, head.ArtifactID, input)
+	if err != nil {
+		return Revision{}, err
+	}
+	head.Latest = revision.RevisionID
+	index.IDs = append(index.IDs, revision.RevisionID)
+	if err := r.commitRevision(projectDir, artifactDir, head, index, revision, input); err != nil {
+		return Revision{}, err
+	}
+	return revision, nil
+}
+
+func newRevision(metadata Metadata, artifactID string, input NewArtifact) (Revision, error) {
 	id, err := newPayloadID()
 	if err != nil {
 		return Revision{}, err
 	}
 	revision := Revision{
-		Metadata: metadata, ArtifactID: head.ArtifactID, RevisionID: id, SourceSHA256: sha256Hex(input.Source),
+		Metadata: metadata, ArtifactID: artifactID, RevisionID: id, SourceSHA256: sha256Hex(input.Source),
 	}
 	if input.Format == FormatZIP {
-		revision.Files = make(map[string]RevisionFile, len(input.SiteFiles))
-		for path, contents := range input.SiteFiles {
-			revision.Files[path] = RevisionFile{Size: int64(len(contents)), SHA256: sha256Hex(contents)}
-		}
-	}
-	head.Latest = id
-	index.IDs = append(index.IDs, id)
-	if err := r.commitRevision(projectDir, artifactDir, head, index, revision, input); err != nil {
-		return Revision{}, err
+		revision.Files = describeSite(input.SiteFiles)
 	}
 	return revision, nil
+}
+
+func describeSite(files map[string][]byte) map[string]RevisionFile {
+	manifest := make(map[string]RevisionFile, len(files))
+	for path, contents := range files {
+		manifest[path] = RevisionFile{Size: int64(len(contents)), SHA256: sha256Hex(contents)}
+	}
+	return manifest
 }
 
 func (r *Repository) commitRevision(projectDir, artifactDir string, head revisionHead, index revisionIndex, revision Revision, input NewArtifact) error {

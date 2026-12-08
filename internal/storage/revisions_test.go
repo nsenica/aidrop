@@ -120,16 +120,12 @@ func TestV2PublicationHistoryAcrossReopen(t *testing.T) {
 	if _, err := r.Create(sequences[0][0]); !errors.Is(err, ErrConflict) {
 		t.Fatalf("duplicate Create error = %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "projects")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("v2 published into legacy namespace: %v", err)
+	if marker, err := os.Stat(filepath.Join(dir, "projects")); err != nil || !marker.Mode().IsRegular() {
+		t.Fatalf("v2 root lacks the legacy opener guard: %v", err)
 	}
 	closeTestV2(t, r)
-	legacy, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if projects, err := legacy.ListProjects(); err != nil || len(projects) != 0 {
-		t.Fatalf("legacy catalog sees v2 state: %v, %v", projects, err)
+	if _, err := Open(dir); err == nil {
+		t.Fatal("legacy opener accepted a v2 volume")
 	}
 	r = openTestV2(t, dir)
 	if projects, err := r.ListProjects(); err != nil || !slices.Equal(projects, []string{"alpha"}) {

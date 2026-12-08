@@ -380,7 +380,9 @@ as UID/GID `10001`; a new named volume inherits the writable `/data` ownership.
 
 The Compose file defaults to `latest`. Pin a specific release by setting
 `AIDROP_VERSION=1.2.3` (without the `v` prefix). Pull again after a release to
-update a running installation:
+update a running installation on the same storage schema. For legacy data,
+follow the [offline upgrade and rollback runbook](VOLUME_UPGRADE.md) before
+starting a v2 image.
 
 ```sh
 AIDROP_VERSION=1.2.3 docker compose --file compose.ghcr.yaml pull
@@ -437,37 +439,11 @@ removes authentication.
 
 ### Backup and restore
 
-The named `aidrop-data` volume contains all current artifacts and metadata. Stop
-the writer before copying the volume so the archive is consistent. These
-commands use the Compose project name from the current directory and save the
-backup on the host:
-
-```sh
-mkdir -p backups
-docker compose stop aidrop
-docker compose run --rm --no-deps -T --entrypoint tar aidrop \
-  -czf - -C /data . > "backups/aidrop-data-$(date +%Y%m%d-%H%M%S).tar.gz"
-docker compose start aidrop
-```
-
-Keep a copy of the archive outside the Docker host. To restore a verified
-backup, stop the service and remove its current Compose volume. **The `down
---volumes` command deletes the current data volume; use it only when you intend
-to replace that data with a verified backup.** The next `compose run` creates
-an empty volume and extracts the backup before the service starts:
-
-```sh
-docker compose down --volumes
-cat backups/aidrop-data-YYYYMMDD-HHMMSS.tar.gz | \
-  docker compose run --rm --no-deps -i -T --entrypoint tar aidrop \
-    -xzf - -C /data
-docker compose up -d aidrop
-```
-
-Replace the archive filename with the backup to restore. If Compose uses a
-custom project name, run these commands from that same project context so they
-refer to the matching named volume. A volume must have one writer; do not mount
-the same data directory into multiple AI Drop instances.
+The named `aidrop-data` volume contains the complete storage catalog, schema
+and artifact payloads. Stop the writer before taking a full-volume backup.
+Follow the [backup and restore procedure](VOLUME_UPGRADE.md) to verify the
+archive and restore into a separate volume. Use a binary that matches the
+backup's storage schema.
 
 ### Limits, browser behavior, and versioning
 

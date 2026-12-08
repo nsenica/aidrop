@@ -29,38 +29,9 @@ type revisionRecovery struct {
 // Startup holds exclusive volume ownership. Validate the entire active
 // catalog before making any change to staged, obsolete, or deleted state.
 func (r *Repository) recoverRevisions() error {
-	projects, err := os.ReadDir(r.projectsDir)
+	plan, err := r.planCatalogRecovery()
 	if err != nil {
 		return err
-	}
-	var plan []revisionRecovery
-	plan = appendDeletionRecovery(plan, r.projectsDir, projects)
-	for _, project := range projects {
-		if ValidateSlug(project.Name()) != nil {
-			continue
-		}
-		projectDir := filepath.Join(r.projectsDir, project.Name())
-		if err := requireRevisionDirectory(projectDir); err != nil {
-			return err
-		}
-		artifacts, err := os.ReadDir(projectDir)
-		if err != nil {
-			return err
-		}
-		plan = appendDeletionRecovery(plan, projectDir, artifacts)
-		for _, artifact := range artifacts {
-			if artifact.Name() == revisionProjectMarker && !artifact.IsDir() {
-				return fmt.Errorf("%w: invalid project presence marker in %s", ErrCorrupt, project.Name())
-			}
-			if ValidateSlug(artifact.Name()) != nil {
-				continue
-			}
-			recovery, err := r.planRevisionRecovery(project.Name(), artifact.Name())
-			if err != nil {
-				return fmt.Errorf("validate %s/%s: %w", project.Name(), artifact.Name(), err)
-			}
-			plan = append(plan, recovery)
-		}
 	}
 
 	// A process restart can observe a rename whose directory sync failed.
@@ -79,6 +50,43 @@ func (r *Repository) recoverRevisions() error {
 		}
 	}
 	return nil
+}
+
+func (r *Repository) planCatalogRecovery() ([]revisionRecovery, error) {
+	projects, err := os.ReadDir(r.projectsDir)
+	if err != nil {
+		return nil, err
+	}
+	var plan []revisionRecovery
+	plan = appendDeletionRecovery(plan, r.projectsDir, projects)
+	for _, project := range projects {
+		if ValidateSlug(project.Name()) != nil {
+			continue
+		}
+		projectDir := filepath.Join(r.projectsDir, project.Name())
+		if err := requireRevisionDirectory(projectDir); err != nil {
+			return nil, err
+		}
+		artifacts, err := os.ReadDir(projectDir)
+		if err != nil {
+			return nil, err
+		}
+		plan = appendDeletionRecovery(plan, projectDir, artifacts)
+		for _, artifact := range artifacts {
+			if artifact.Name() == revisionProjectMarker && !artifact.IsDir() {
+				return nil, fmt.Errorf("%w: invalid project presence marker in %s", ErrCorrupt, project.Name())
+			}
+			if ValidateSlug(artifact.Name()) != nil {
+				continue
+			}
+			recovery, err := r.planRevisionRecovery(project.Name(), artifact.Name())
+			if err != nil {
+				return nil, fmt.Errorf("validate %s/%s: %w", project.Name(), artifact.Name(), err)
+			}
+			plan = append(plan, recovery)
+		}
+	}
+	return plan, nil
 }
 
 func appendDeletionRecovery(plan []revisionRecovery, dir string, entries []os.DirEntry) []revisionRecovery {
