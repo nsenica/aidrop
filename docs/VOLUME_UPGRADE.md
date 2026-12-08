@@ -11,6 +11,10 @@ imported version is the first retained revision. Older overwritten or deleted
 legacy versions are unavailable. Legacy standalone HTML and Markdown have
 size metadata but no stored checksum before import. ZIP validation compares
 the archive with the saved extracted tree, including file membership and bytes.
+An already committed ZIP can contain filenames that today's upload policy
+rejects. The offline import preserves those files after validating the archive
+structure, resource limits and saved tree. The filename policy still applies
+to new ZIP uploads and replacements.
 
 ## Prepare and back up
 
@@ -132,23 +136,29 @@ later feedback state, including its artifact and revision associations.
 ## Repeat the disposable qualification
 
 From the repository, run the storage interruption and ENOSPC tests, then build
-the published legacy fixture binary and the candidate. The integration probe
-uses Python 3, `tar`, two local binaries and a loopback listener. Set
+the pre-policy fixture binary, the published legacy baseline and the candidate.
+The integration probe uses Python 3, `tar` and a loopback listener. Set
 `TMPDIR` to a disposable directory with enough free space for both builds
 and fixtures if the system temp directory is small.
 
 ```sh
 go test ./internal/storage -run 'Test(Migration|V2Schema)' -count=1 -v
 fixture_dir=$(mktemp -d)
-mkdir "$fixture_dir/legacy-source"
+mkdir "$fixture_dir/pre-policy-source" "$fixture_dir/legacy-source"
+git archive f7b694ccb4117e138e5f23029979bd23bba6981c > "$fixture_dir/pre-policy-source.tar"
+tar -xf "$fixture_dir/pre-policy-source.tar" -C "$fixture_dir/pre-policy-source"
+go -C "$fixture_dir/pre-policy-source" build -o "$fixture_dir/pre-policy-aidrop" ./cmd/aidrop
 git archive 558cdd32fb4dd9a054b6cf36585153a0c8a392ac > "$fixture_dir/legacy-source.tar"
 tar -xf "$fixture_dir/legacy-source.tar" -C "$fixture_dir/legacy-source"
 go -C "$fixture_dir/legacy-source" build -o "$fixture_dir/legacy-aidrop" ./cmd/aidrop
 go build -o "$fixture_dir/candidate-aidrop" ./cmd/aidrop
-python3 scripts/qualify-migration.py "$fixture_dir/legacy-aidrop" "$fixture_dir/candidate-aidrop"
+python3 scripts/qualify-migration.py "$fixture_dir/pre-policy-aidrop" \
+  "$fixture_dir/legacy-aidrop" "$fixture_dir/candidate-aidrop"
 ```
 
 The interruption test exits its child process mid-publication. The disk-full
 test injects the filesystem's ENOSPC error at the second source write. The
 binary probe switches data roots on the same local address and restores both
-complete archives into independent directories.
+complete backups into independent directories. It imports a ZIP committed by
+the pre-policy binary and checks that both the legacy baseline and the candidate
+reject new uploads of that same ZIP.

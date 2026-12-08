@@ -45,7 +45,7 @@ func runCommand(args []string) error {
 		return errors.New("usage: aidrop migrate -source LEGACY_DIR -destination V2_DIR")
 	}
 	if err := storage.MigrateLegacy(*source, *destination, func(body []byte) (string, map[string][]byte, error) {
-		site, err := zipsite.Extract(body)
+		site, err := zipsite.ExtractLegacy(body)
 		return site.EntryPoint, site.Files, err
 	}); err != nil {
 		return fmt.Errorf("migrate artifact storage: %w", err)

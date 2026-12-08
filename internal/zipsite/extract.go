@@ -52,8 +52,18 @@ type pathNode struct {
 	explicit bool
 }
 
-// Extract validates and expands a ZIP archive using the documented resource limits.
+// Extract validates and expands a new ZIP upload.
 func Extract(source []byte) (Site, error) {
+	return extract(source, true)
+}
+
+// ExtractLegacy validates and expands an already committed ZIP for offline
+// migration. The upload filename policy applies only to new publications.
+func ExtractLegacy(source []byte) (Site, error) {
+	return extract(source, false)
+}
+
+func extract(source []byte, applyUploadFilenamePolicy bool) (Site, error) {
 	if len(source) == 0 {
 		return Site{}, fmt.Errorf("%w: empty archive", ErrInvalidArchive)
 	}
@@ -76,7 +86,7 @@ func Extract(source []byte) (Site, error) {
 	var compressedTotal uint64
 	var declaredExtracted uint64
 	for _, file := range reader.File {
-		entry, err := validateEntry(file, pathNodes)
+		entry, err := validateEntry(file, pathNodes, applyUploadFilenamePolicy)
 		if err != nil {
 			return Site{}, err
 		}
@@ -132,7 +142,7 @@ func Extract(source []byte) (Site, error) {
 	return Site{Files: files, EntryPoint: entryPoint}, nil
 }
 
-func validateEntry(file *zip.File, nodes map[string]*pathNode) (validatedEntry, error) {
+func validateEntry(file *zip.File, nodes map[string]*pathNode, applyUploadFilenamePolicy bool) (validatedEntry, error) {
 	rawPath := file.Name
 	mode := file.Mode()
 	if rawPath == "" || strings.HasPrefix(rawPath, "/") || strings.ContainsAny(rawPath, "\\:") || strings.IndexByte(rawPath, 0) >= 0 {
@@ -149,7 +159,7 @@ func validateEntry(file *zip.File, nodes map[string]*pathNode) (validatedEntry, 
 	if err := storage.ValidateSitePath(path); err != nil {
 		return validatedEntry{}, fmt.Errorf("%w: unsafe archive path", ErrInvalidArchive)
 	}
-	if isSensitiveArchivePath(path) {
+	if applyUploadFilenamePolicy && isSensitiveArchivePath(path) {
 		return validatedEntry{}, fmt.Errorf("%w: sensitive archive path", ErrInvalidArchive)
 	}
 	if err := registerPath(path, isDir, nodes); err != nil {

@@ -24,8 +24,8 @@ type legacyArtifact struct {
 type legacyZIPExtractor func([]byte) (entryPoint string, files map[string][]byte, err error)
 
 // MigrateLegacy imports the committed current catalog while the legacy writer
-// is stopped. Both roots must exist. extractZIP applies the service's upload
-// validation so the legacy extracted tree can be checked against its archive.
+// is stopped. Both roots must exist. extractZIP validates and expands the
+// committed archive for comparison with the legacy extracted tree.
 func MigrateLegacy(source, destination string, extractZIP func([]byte) (string, map[string][]byte, error)) error {
 	return migrateLegacy(source, destination, extractZIP, nil)
 }

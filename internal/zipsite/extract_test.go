@@ -107,6 +107,9 @@ func TestExtractRejectsUnsafeArchiveEntries(t *testing.T) {
 			if _, err := Extract(archive); !errors.Is(err, ErrInvalidArchive) {
 				t.Fatalf("Extract error = %v, want ErrInvalidArchive", err)
 			}
+			if _, err := ExtractLegacy(archive); !errors.Is(err, ErrInvalidArchive) {
+				t.Fatalf("ExtractLegacy error = %v, want ErrInvalidArchive", err)
+			}
 		})
 	}
 }
