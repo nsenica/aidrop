@@ -115,6 +115,7 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 	}
 	unbound := !headless && head.IndexSHA256 == ""
 	retained := make(map[string]int, len(index.IDs))
+	anchorRevisions := make(map[string]Metadata, len(index.IDs))
 	for position, id := range index.IDs {
 		record, err := r.readRevisionManifest(project, artifact, head, id)
 		if err == nil {
@@ -124,6 +125,7 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 			return recovery, fmt.Errorf("validate revision %s: %w", id, err)
 		}
 		retained[id] = position
+		anchorRevisions[id] = record.Metadata
 	}
 
 	staged := make(map[string]bool)
@@ -132,9 +134,16 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 	if err != nil {
 		return recovery, err
 	}
+	feedbackStages := revisionCleanupBatch{dir: dir}
 	for _, entry := range entries {
 		name := entry.Name()
-		if id, ok := strings.CutPrefix(name, revisionStagePrefix); ok && ValidRevisionID(id) && entry.Type().IsRegular() {
+		if name == feedbackName && !headless {
+			if err := validateRecoveredFeedback(dir, head.ArtifactID, index.IDs, anchorRevisions); err != nil {
+				return recovery, err
+			}
+		} else if id, ok := strings.CutPrefix(name, feedbackStagePrefix); ok && ValidRevisionID(id) && entry.Type().IsRegular() {
+			feedbackStages.names = append(feedbackStages.names, name)
+		} else if id, ok := strings.CutPrefix(name, revisionStagePrefix); ok && ValidRevisionID(id) && entry.Type().IsRegular() {
 			if _, committed := retained[id]; unbound && committed {
 				return recovery, fmt.Errorf("%w: unbound index selects staged revision %s", ErrCorrupt, id)
 			}
@@ -208,6 +217,9 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 	}
 	if len(stagedHeads.names) != 0 {
 		recovery.cleanup = append(recovery.cleanup, stagedHeads)
+	}
+	if len(feedbackStages.names) != 0 {
+		recovery.cleanup = append(recovery.cleanup, feedbackStages)
 	}
 	return recovery, nil
 }

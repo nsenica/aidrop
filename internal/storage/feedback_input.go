@@ -1,0 +1,179 @@
+package storage
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+const maxFeedbackBodyBytes = 4 << 10
+
+func validFeedbackBody(body string) bool {
+	return len(body) <= maxFeedbackBodyBytes && utf8.ValidString(body) &&
+		strings.TrimSpace(body) != "" && !strings.ContainsRune(body, 0)
+}
+
+func (a FeedbackAuthorInput) normalized() (FeedbackAuthorInput, error) {
+	if len(a.AuthorName) > 512 || !utf8.ValidString(a.AuthorName) || utf8.RuneCountInString(a.AuthorName) > 128 {
+		return FeedbackAuthorInput{}, fmt.Errorf("%w: author_name must be at most 128 Unicode scalars and 512 UTF-8 bytes", ErrInvalidFeedback)
+	}
+	if strings.TrimSpace(a.AuthorName) == "" {
+		a.AuthorName = ""
+	} else if strings.ContainsFunc(a.AuthorName, unicode.IsControl) {
+		return FeedbackAuthorInput{}, fmt.Errorf("%w: author_name contains a control character", ErrInvalidFeedback)
+	}
+	if len(a.AuthorID) > 128 {
+		return FeedbackAuthorInput{}, fmt.Errorf("%w: author_id must be at most 128 ASCII characters", ErrInvalidFeedback)
+	}
+	if strings.Trim(a.AuthorID, " \t\r\n") == "" {
+		a.AuthorID = ""
+	} else {
+		for _, c := range a.AuthorID {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._:-", c)) {
+				return FeedbackAuthorInput{}, fmt.Errorf("%w: author_id permits ASCII letters, digits and ._:-", ErrInvalidFeedback)
+			}
+		}
+	}
+	if strings.Trim(a.AuthorKind, " \t\r\n") == "" {
+		a.AuthorKind = ""
+	}
+	switch a.AuthorKind {
+	case "", "human", "agent", "unknown":
+	default:
+		return FeedbackAuthorInput{}, fmt.Errorf("%w: author_kind must be human, agent or unknown", ErrInvalidFeedback)
+	}
+	return a, nil
+}
+
+func (a FeedbackAuthorInput) attribution(channel FeedbackChannel) (FeedbackAttribution, error) {
+	if a.AuthorID == "" {
+		id, err := newPayloadID()
+		if err != nil {
+			return FeedbackAttribution{}, err
+		}
+		a.AuthorID = id
+	}
+	if a.AuthorName == "" {
+		a.AuthorName = "Anonymous"
+	}
+	if a.AuthorKind == "" {
+		a.AuthorKind = "unknown"
+	}
+	return FeedbackAttribution{a, "declared", channel}, nil
+}
+
+func (a FeedbackAttribution) valid() bool {
+	author, err := a.FeedbackAuthorInput.normalized()
+	return err == nil && author == a.FeedbackAuthorInput &&
+		author.AuthorID != "" && author.AuthorName != "" && author.AuthorKind != "" &&
+		a.IdentityStatus == "declared" &&
+		(a.SubmissionChannel == FeedbackWeb || a.SubmissionChannel == FeedbackREST || a.SubmissionChannel == FeedbackManagementMCP)
+}
+
+func (input *CreateFeedbackInput) UnmarshalJSON(body []byte) error {
+	type wire CreateFeedbackInput
+	var decoded wire
+	if err := decodeFeedbackInput(body, &decoded); err != nil {
+		return err
+	}
+	*input = CreateFeedbackInput(decoded)
+	return nil
+}
+
+func (input *ReplyFeedbackInput) UnmarshalJSON(body []byte) error {
+	type wire ReplyFeedbackInput
+	var decoded wire
+	if err := decodeFeedbackInput(body, &decoded); err != nil {
+		return err
+	}
+	*input = ReplyFeedbackInput(decoded)
+	return nil
+}
+
+func (input *ModerateFeedbackInput) UnmarshalJSON(body []byte) error {
+	type wire ModerateFeedbackInput
+	var decoded wire
+	if err := decodeFeedbackInput(body, &decoded); err != nil {
+		return err
+	}
+	*input = ModerateFeedbackInput(decoded)
+	return nil
+}
+
+func decodeFeedbackInput(body []byte, input any) error {
+	if !utf8.Valid(body) || !validFeedbackUnicodeEscapes(body) {
+		return fmt.Errorf("%w: malformed JSON Unicode", ErrInvalidFeedback)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(input); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidFeedback, err)
+	}
+
+	// encoding/json accepts case-insensitive field names, duplicate keys and
+	// null in string fields. Require exact, unambiguous fields for retry intent.
+	return checkFeedbackFields(json.NewDecoder(bytes.NewReader(body)))
+}
+
+func checkFeedbackFields(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidFeedback, err)
+	}
+	if token == nil {
+		return fmt.Errorf("%w: null is not a feedback field value", ErrInvalidFeedback)
+	}
+	if token != json.Delim('{') {
+		return nil
+	}
+	seen := make(map[string]bool)
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrInvalidFeedback, err)
+		}
+		name := key.(string)
+		if seen[name] || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz_0123456789") != "" {
+			return fmt.Errorf("%w: duplicate or noncanonical field %q", ErrInvalidFeedback, name)
+		}
+		seen[name] = true
+		if err := checkFeedbackFields(decoder); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
+}
+
+// encoding/json otherwise replaces unpaired escaped UTF-16 surrogates with
+// U+FFFD. Accept a literal or escaped U+FFFD, and reject malformed pairs.
+func validFeedbackUnicodeEscapes(body []byte) bool {
+	for i := 0; i+1 < len(body); i++ {
+		if body[i] != '\\' {
+			continue
+		}
+		i++
+		if body[i] != 'u' || i+4 >= len(body) {
+			continue
+		}
+		first := strings.ToLower(string(body[i+1 : i+3]))
+		i += 4
+		switch first {
+		case "d8", "d9", "da", "db":
+			if i+6 >= len(body) || body[i+1] != '\\' || body[i+2] != 'u' {
+				return false
+			}
+			second := strings.ToLower(string(body[i+3 : i+5]))
+			if second != "dc" && second != "dd" && second != "de" && second != "df" {
+				return false
+			}
+			i += 6
+		case "dc", "dd", "de", "df":
+			return false
+		}
+	}
+	return true
+}

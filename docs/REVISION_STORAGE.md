@@ -22,7 +22,8 @@ v2/projects/<project>/<artifact>/
         revision.json
         source
         site/<normalized-file-path>       (ZIP only)
-    review.json                           (reserved for AID-26.6)
+    feedback-v1.json                      (committed feedback, when present)
+    .feedback-v1-<stage-id>               (staged feedback, if present)
     .head-<revision-id>                    (staged head, if present)
 v2/projects/<project>/.project/           (empty directory recording project presence)
 ```
@@ -111,8 +112,8 @@ the index, including after an uncertain publication.
 
 Once validation passes, startup syncs the directories that hold the observed
 heads and deletion renames before removing unreachable files. It reclaims
-generated staged heads, unreferenced revision directories, obsolete generated
-indexes and deletion tombstones. An artifact with no head qualifies for
+generated staged heads and feedback files, unreferenced revision directories,
+obsolete generated indexes and deletion tombstones. An artifact with no head qualifies for
 reclamation only if its candidate state can be accounted for by matching
 staged-head names. Candidate directories are synced before their staging
 evidence is removed. An older interrupted P02 create that left a payload or
@@ -166,23 +167,108 @@ choosing whether to issue another project deletion. This process establishes
 present storage state. Operation IDs serve as diagnostic identifiers until
 the corresponding tombstones are reclaimed.
 
-All feedback state for an artifact, including snapshots, caches, event
-streams and retry records, must live beneath its artifact directory. Future
-feedback operations must check the expected artifact identity and committed
-revision membership while holding the existing catalog and artifact locks,
-before reading or mutating state. Replies, retries, cursors and cached
-results referring to old identities must become unavailable after deletion,
-even when the slugs are reused. AID-26.6 and AID-26.7 own those live
-contracts and comment-level moderation.
+Feedback lives inside the artifact directory and shares namespace deletion.
+Every new feedback access checks the expected artifact identity. Recreating a
+slug creates an empty feedback history under a fresh artifact ID. Copies
+already read by an in-flight caller reflect the snapshot that caller opened.
 
 Deletion covers active serving storage. Backups, external caches, downloaded
 files and other copies follow their own retention policies. Restoring a
 pre-delete backup can restore the deleted bytes. Directory removal also
 provides no physical erasure guarantee.
 
+## Feedback records and writes
+
+`feedback-v1.json` is the authoritative snapshot for an artifact. Its absence
+means empty feedback on a pre-P07 artifact. Recovery leaves an existing
+`review.json` opaque. A feedback mutation takes the catalog read lock and the
+artifact write lock in that order. Publication and artifact deletion take the
+same locks, and project deletion takes the catalog write lock. Storage
+releases those locks before adapters encode a response.
+
+Create checks the expected artifact and retained revision. Replies inherit the
+thread's originating revision and context, even after republishing. A
+successful mutation appends one event, advances the snapshot watermark and
+increments that thread's version. Events record the state and version at the
+time of the action. A resolved thread still accepts replies and retains its
+state until reopened. `ReadFeedback` gives adapters a consistent view by
+sequence. Events carry attribution and context even with the body omitted,
+and the comment ID looks up the attributed detail. Public routes, browser
+profile persistence and cursor encoding are downstream work.
+
+Adapters generate 16 cryptographically random bytes for each new operation
+and encode them as 32 lowercase hex characters. Retry using the same operation
+ID and input. Storage binds each ID once per artifact to a versioned digest of
+the originating revision, action and target, original anchor, body,
+moderation precondition, supplied attribution and server channel. Omitted
+and blank identity fields have the same retry meaning. Explicit values such
+as `Anonymous` and `unknown` remain distinct from omitted values. On replay,
+storage compares the original intent before applying current preconditions
+or filling identity defaults. A changed intent gets a generic conflict. A
+match returns the original comment ID, participant ID and event, including
+the original state and version.
+
+Names, kinds and IDs are declared public labels and confer no privilege or
+verified authorship. Participants can reuse a returned ID with an editable
+name and kind in a browser profile or agent configuration. Each comment
+captures its own values, including comments from authenticated MCP. Names
+allow 128 Unicode scalars and 512 UTF-8 bytes. IDs allow up to 128 ASCII
+letters, digits or `._:-` characters. Kinds are `human`, `agent` or
+`unknown`. Blank fields independently use `Anonymous`, `unknown` and a
+generated 128-bit participant ID. Whitespace-only names and ASCII
+space/tab/CR/LF-only IDs and kinds count as blank. Adapters escape names,
+comments and hints as text. Storage limits comment bodies to 4 KiB and
+combined anchor text fields to 2 KiB. Strict input structs reject client
+verification and channel fields. The trusted adapter chooses `web`, `rest`
+or `management_mcp`.
+
+### Context and verification
+
+- `revision_only` attaches to the retained revision and makes no selection
+  claim.
+- `live_hint` captures the quote and optional path or DOM hint for HTML or ZIP.
+  It is explicitly unverified and `live_page_verified` is false. Storage
+  neither searches for matches nor resolves child paths to establish
+  provenance.
+- `markdown_source` checks the pinned SHA-256, UTF-8 byte boundaries and exact
+  original quote using [the Markdown coordinate validator](MARKDOWN_COORDINATES.md).
+  `markdown_rendered` validates against the stored Markdown's rendered
+  projection and returns contributing byte ranges. Contributions may skip
+  syntax and are separate from exact source quote spans.
+- `stored_projection` returns `ErrStoredProjectionUnavailable` without a
+  write until the trusted AID-26.15 validator is available. That validator
+  must check the retained revision and file, digest, mapping version, offset
+  units, coordinates and quote. Verified stored-file provenance describes
+  the stored file. The active nested page stays unverified.
+
+### Moderation, durability and recovery
+
+Resolve, reopen and comment deletion require the existing management
+authorization at the adapter and the expected thread version in storage. The
+declared author fields never authorize moderation. Comment deletion preserves
+the original comment ID, attribution, context and event sequence as a
+tombstone. It removes the body and its retry digest from the authoritative
+snapshot and appends a deletion event so consumers beyond the original
+sequence still see the change. Surviving replies stay attached to their
+original thread. A retry of the retired operation returns unavailable.
+Redaction applies to the committed snapshot. Backup copies and abandoned
+stages may retain prior bytes until their own cleanup.
+
+Storage writes and syncs a unique stage beside the snapshot, renames it over
+the snapshot and syncs the artifact directory. A stage-write error leaves
+the prior snapshot authoritative. A rename-attempt or directory sync error
+returns `UncertainFeedbackError` with that operation ID. A matching replay
+confirms directory durability before acknowledging either a live result or
+a retired outcome. Startup validates the snapshot schema, artifact identity,
+retained revision references, context relationships, thread and event
+sequences, and operation links before reclaiming anything in the catalog.
+It syncs all observed authority directories before removing generated
+stages. Stages are never promoted to committed feedback.
+
 ## Growth and measured costs
 
-Storage grows with every source, every extracted ZIP tree, and their manifests.
+Storage grows with every source, extracted ZIP tree, manifest and feedback
+record.
 There is no cumulative quota, retention limit, deduplication, or automatic
 pruning. The next publication needs free space for its complete payload and
 index before it can commit. Disk pressure leaves existing history in place.
@@ -206,16 +292,29 @@ end-to-end publication outside the measurement.
 | Revision index | 100 revisions | 3,567 B | 24–32 µs | 43–45 µs |
 | Revision index | 1,000 revisions | 35,067 B | 253–295 µs | 127–141 µs |
 | Revision index | 10,000 revisions | 350,067 B | 2.58–2.70 ms | 0.93–1.02 ms |
-| Projected review snapshot | 100 comments | 64,029 B | 0.30–0.34 ms | 0.22–0.24 ms |
-| Projected review snapshot | 1,000 comments | 640,930 B | 3.0–6.1 ms | 3.4–5.6 ms |
-| Projected review snapshot | 10,000 comments | 6,418,931 B | 38.6–55.3 ms | 29.0–38.6 ms |
 
-The projected snapshot fixture includes 240 bytes of comment text, declared
-author and revision fields, one event and one retry record per comment. Its
-costs describe the synthetic accumulated state. Production schema, validation,
-atomic replacement and disk performance remain for the feedback work.
+The feedback benchmark uses the committed schema with one thread per 20
+comments, 240-byte comment bodies, one event and one retry digest per
+comment. Decode reads and validates the on-disk snapshot. Mutation measures
+a complete new write, including the existing snapshot read, rename, and
+file and directory sync. The distinct-artifact benchmark runs four
+mutations concurrently against four separate 10,000-comment artifacts.
+Runtime allocations are per operation, with one four-mutation batch counting
+as one operation in the distinct-artifact case. Startup processes one
+decoded feedback snapshot at a time. Mutations can overlap across distinct
+artifacts, so their working memory adds up. These measurements use tmpfs,
+and deployment-volume latency depends on its filesystem and storage.
+
+| Existing comments | Snapshot bytes | Read and validate | Full mutation | Read allocation | Mutation allocation |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 4.5–5.9 µs | 181–199 µs | 688–689 B, 7 allocs | 14.9–19.0 kB, 107–165 allocs |
+| 100 | 70,902 | 0.72–0.80 ms | 1.18–1.21 ms | 418–419 kB, 678–681 allocs | 565–595 kB, 886–897 allocs |
+| 10,000 | 7,118,403 | 72–79 ms | 112–116 ms | 37.1 MB, 64,720–64,721 allocs | 78.1–86.4 MB, 75,379–75,393 allocs |
+
+Four concurrent mutations averaged 160–182 ms per batch across the three
+runs and allocated about 346 MB per batch. The isolated benchmark process
+peaked at 223,988 KiB RSS, including fixture setup and the Go runtime.
 
 ```sh
-go test ./internal/storage -run '^$' \
-  -bench 'Benchmark(RevisionIndex|ProjectedReviewSnapshot)$' -benchtime=250ms -count=3
+go test ./internal/storage -run '^$' -bench '^BenchmarkFeedback' -benchtime=10x -benchmem -count=3
 ```
