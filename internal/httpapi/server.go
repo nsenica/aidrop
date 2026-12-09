@@ -438,30 +438,20 @@ func (s *server) publicArtifactContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sitePath := strings.TrimPrefix(r.URL.Path, basePath)
-	if sitePath == "" {
-		metadata, contents, err := s.repository.GetPublicRoot(project, artifact)
-		if err != nil {
-			writeStorageError(w, err)
-			return
-		}
-		if metadata.Format != storage.FormatHTML && metadata.Format != storage.FormatZIP {
-			s.notFound(w, r)
-			return
-		}
-		servePublicSiteFile(w, artifactEntryPoint(metadata), contents, r.Method == http.MethodHead)
-		return
-	}
 	if strings.HasSuffix(sitePath, "/") {
 		sitePath = strings.TrimSuffix(sitePath, "/") + "/index.html"
 	}
-	contents, err := s.repository.GetSiteFile(project, artifact, sitePath)
+	metadata, contents, err := s.repository.GetEmbeddedContent(project, artifact, sitePath)
 	if err != nil {
-		if errors.Is(err, storage.ErrInvalidSitePath) {
+		if errors.Is(err, storage.ErrInvalidSitePath) || errors.Is(err, storage.ErrNoEmbeddedContent) {
 			s.notFound(w, r)
 			return
 		}
 		writeStorageError(w, err)
 		return
+	}
+	if sitePath == "" {
+		sitePath = artifactEntryPoint(metadata)
 	}
 	servePublicSiteFile(w, sitePath, contents, r.Method == http.MethodHead)
 }

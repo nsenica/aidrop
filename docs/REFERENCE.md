@@ -108,8 +108,10 @@ opened at that URL selects one revision for its iframe. Publishing again does
 not switch the open viewer. Use **Link to this revision** in the HTML or ZIP
 viewer, or construct the preview URL from the publication's `revision_id`.
 Unqualified direct file and embedded URLs remain latest aliases for existing
-clients. A clicked cross-artifact `/p/` link leaves the current viewer and
-opens the destination's latest preview.
+clients. The embedded alias accepts standalone HTML at its root and ZIP at
+its root or an extracted path. It returns `404 route not found` for Markdown
+or a subpath of standalone HTML. A clicked cross-artifact `/p/` link leaves
+the current viewer and opens the destination's latest preview.
 
 All retained revisions are public without accounts until explicit artifact
 or project deletion. Publishing new content leaves the existing history
@@ -132,10 +134,17 @@ For the following public GET and HEAD routes, let `R` be
 Unknown revisions, files and transformation versions return 404. Supported
 relative ZIP URLs, including nested links, module imports and assets, resolve
 inside the selected revision. Root-relative, origin-absolute, and remote URLs
-are outside revision pinning and can leave the revision. The preview does
-not rewrite them into ZIP paths. A publisher's HTML `<base>` URL is disabled
-in the pinned response. To keep a ZIP self-contained, use relative URLs
-that stay within the extracted site.
+are outside revision pinning and can leave the revision. Use relative URLs
+that stay within the extracted site to keep a ZIP self-contained.
+
+Both standalone HTML and ZIP viewers display the URL limits on the latest
+preview and on a revision-qualified preview. For either format, a publisher's
+`<base href>` cannot set the pinned document's effective base URL. A standalone
+page can lose relative assets or links that depend on it. Browsers may still
+try speculative fetches using the publisher's base URL. The direct latest
+embedded route `/_aidrop/content/{project}/{artifact}/` and the existing
+`?_aidrop_content=1` alias still honor publisher base URLs under the
+existing sandbox policy.
 
 Pinned responses send `Cache-Control: no-store`. Successful responses identify
 the artifact and revision in `X-AI-Drop-Artifact-ID` and

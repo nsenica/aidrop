@@ -208,16 +208,33 @@ test('a revision-qualified Markdown preview identifies the exact, separately ava
   expect((await request.get(prefix + '/files/index.html')).status()).toBe(404);
 });
 
-test('a publisher base element cannot change the pinned document base URL', async ({ page, request }) => {
-  const path = management.replace(/site$/, 'base');
-  const html = '<!doctype html><base href="/unsupported/"><p>Base fixture</p>';
-  const first = await publish(request, 'POST', Buffer.from(html), undefined, path, 'text/html');
+test('standalone viewers explain the disabled base URL while the legacy embed still uses it', async ({ page, request }) => {
+  const assets = await publish(request, 'POST', makeZip({
+    'index.html': '<!doctype html><h1>Assets</h1>',
+    'assets/logo.svg': svg,
+  }), undefined, management.replace(/site$/, 'base-assets'));
+  expect(assets.status()).toBe(201);
+  const baseURL = `/_aidrop/content/${project}/base-assets/assets/`;
+  const html = `<!doctype html><base href="${baseURL}"><img src="logo.svg" alt="Base logo">`;
+  const first = await publish(request, 'POST', Buffer.from(html), undefined, management.replace(/site$/, 'base'), 'text/html');
   expect(first.status()).toBe(201);
   const { revision_id: revision } = await first.json();
   const pinned = revisionPath(revision, 'base');
-  await page.goto(pinned + '/preview/');
+  const latestHTML = `/p/${project}/base/`;
   const frame = page.frameLocator('iframe');
-  await expect(frame.getByText('Base fixture')).toBeVisible();
-  const baseURL = await frame.locator('body').evaluate(() => document.baseURI);
-  expect(new URL(baseURL).pathname).toBe(pinned + '/content/');
+  for (const alias of [`/_aidrop/content/${project}/base/`, latestHTML + '?_aidrop_content=1']) {
+    await page.goto(alias);
+    await expect.poll(() => page.getByRole('img', { name: 'Base logo' }).evaluate((img) => img.naturalWidth)).toBe(12);
+  }
+
+  for (const viewer of [latestHTML, pinned + '/preview/']) {
+    await page.goto(viewer);
+    await expect(page.getByText('HTML base URLs are disabled.')).toBeVisible();
+    await expect(page.getByText('root-relative or absolute URLs can leave this revision.')).toBeVisible();
+    await expect(page.locator('iframe')).toHaveAttribute('sandbox', 'allow-scripts allow-top-navigation-by-user-activation');
+    await expect(page.locator('iframe')).toHaveAttribute('src', pinned + '/content/');
+    const image = frame.getByRole('img', { name: 'Base logo' });
+    expect(await image.evaluate((img) => new URL(img.baseURI).pathname)).toBe(pinned + '/content/');
+    expect(await image.evaluate((img) => img.naturalWidth)).toBe(0);
+  }
 });

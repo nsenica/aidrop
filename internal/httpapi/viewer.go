@@ -36,7 +36,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     .breadcrumbs a:hover { color: #315ac1; }
     .breadcrumbs [aria-current="page"] { max-width: min(28vw, 280px); overflow: hidden; color: #27364d; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
     .preview-label { flex: none; padding: 6px 9px; border: 1px solid #e1e8f5; border-radius: 999px; background: #f7f9fd; color: #6d7b92; font-size: .7rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
-    .zip-notice { margin: 0; padding: 6px 24px; color: #53627b; font-size: .83rem; }
+    .revision-notice { margin: 0; padding: 6px 24px; color: #53627b; font-size: .83rem; }
     main { display: flex; min-height: 0; flex: 1; padding: 10px; }
     iframe { display: block; width: 100%; min-height: 0; flex: 1; border: 1px solid #dce3ee; border-radius: 12px; background: #fff; box-shadow: 0 5px 20px #263c6310; }
     @media (max-width: 680px) {
@@ -60,7 +60,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     </nav>
     {{if .RevisionURL}}<a class="preview-label" href="{{.RevisionURL}}">Link to this revision</a>{{else}}<span class="preview-label">Published preview</span>{{end}}
   </header>
-  {{if .ZIP}}<p class="zip-notice">Relative site URLs stay in this revision. Absolute URLs can leave it. HTML base URLs are disabled.</p>{{end}}
+  {{if .RevisionURL}}<p class="revision-notice">{{if .ZIP}}Relative site URLs stay in this revision. {{end}}Links and assets with root-relative or absolute URLs can leave this revision. HTML base URLs are disabled.</p>{{end}}
   <main>
     <iframe src="{{.ContentURL}}" title="{{.Artifact}} published content" sandbox="allow-scripts allow-top-navigation-by-user-activation"></iframe>
   </main>

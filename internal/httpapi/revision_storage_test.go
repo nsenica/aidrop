@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -15,6 +17,63 @@ import (
 	"aidrop/internal/config"
 	"aidrop/internal/storage"
 )
+
+func TestLegacyEmbeddedContentErrorsWithV2Storage(t *testing.T) {
+	root := t.TempDir()
+	repository, err := storage.OpenV2(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := repository.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	const token = "test-token"
+	handler := NewHandler(config.Config{BearerToken: token}, repository)
+	publish := func(artifact string, format storage.Format, body []byte) storage.Metadata {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/demo/artifacts/"+artifact, bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", string(format))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != http.StatusCreated {
+			t.Fatalf("POST %s = %d, %s", artifact, response.Code, response.Body)
+		}
+		var metadata storage.Metadata
+		if err := json.Unmarshal(response.Body.Bytes(), &metadata); err != nil {
+			t.Fatal(err)
+		}
+		return metadata
+	}
+	publish("html", storage.FormatHTML, []byte("<h1>HTML</h1>"))
+	notes := publish("notes", storage.FormatMarkdown, []byte("# Notes\n"))
+	publish("site", storage.FormatZIP, makeTestZIP(t, map[string][]byte{"index.html": []byte("<h1>ZIP</h1>")}))
+
+	check := func(path, message string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/_aidrop/content/demo/"+path, nil))
+		var body map[string]string
+		if response.Code != http.StatusNotFound || json.Unmarshal(response.Body.Bytes(), &body) != nil ||
+			len(body) != 2 || body["code"] != "not_found" || body["message"] != message {
+			t.Errorf("GET %s = %d, %s, want 404 not_found with message %q", path, response.Code, response.Body, message)
+		}
+	}
+	check("html/style.css", "route not found")
+	check("notes/style.css", "route not found")
+	check("notes/", "route not found")
+	check("missing/", "artifact not found")
+	check("missing/style.css", "artifact not found")
+	check("site/missing.css", "artifact not found")
+
+	source := filepath.Join(root, "v2", "projects", "demo", "notes", "revisions", notes.RevisionID, "source")
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	check("notes/", "route not found")
+}
 
 func TestRESTAdaptersWithV2Storage(t *testing.T) {
 	repository, err := storage.OpenV2(t.TempDir())

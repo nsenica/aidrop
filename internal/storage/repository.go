@@ -38,6 +38,7 @@ var (
 	ErrInvalidSlug          = errors.New("invalid slug")
 	ErrInvalidSitePath      = errors.New("invalid site file path")
 	ErrInvalidFormat        = errors.New("invalid artifact format")
+	ErrNoEmbeddedContent    = errors.New("artifact format does not support the embedded path")
 	ErrConfirmationRequired = errors.New("project deletion confirmation is required")
 	ErrConfirmationMismatch = errors.New("project deletion confirmation does not match")
 	ErrConflict             = errors.New("artifact already exists")
@@ -296,6 +297,37 @@ func (r *Repository) readPublicRootLocked(project, artifact string, record metad
 		return r.readSiteFileLocked(project, artifact, record, record.EntryPoint)
 	}
 	return r.readSourceLocked(project, artifact, record)
+}
+
+// GetEmbeddedContent reads the latest HTML root, ZIP entry point, or ZIP file.
+// Check the format and read the payload from the same committed publication.
+func (r *Repository) GetEmbeddedContent(project, artifact, sitePath string) (Metadata, []byte, error) {
+	if err := ValidateSlug(project); err != nil {
+		return Metadata{}, nil, fmt.Errorf("project: %w", err)
+	}
+	if err := ValidateSlug(artifact); err != nil {
+		return Metadata{}, nil, fmt.Errorf("artifact: %w", err)
+	}
+	unlock := r.lockArtifact(project, artifact, false)
+	defer unlock()
+
+	record, err := r.readRecord(project, artifact)
+	if err != nil {
+		return Metadata{}, nil, err
+	}
+	switch {
+	case sitePath == "" && (record.Format == FormatHTML || record.Format == FormatZIP):
+		contents, err := r.readPublicRootLocked(project, artifact, record)
+		return record.Metadata, contents, err
+	case record.Format == FormatZIP:
+		if err := ValidateSitePath(sitePath); err != nil {
+			return Metadata{}, nil, err
+		}
+		contents, err := r.readSiteFileLocked(project, artifact, record, sitePath)
+		return record.Metadata, contents, err
+	default:
+		return Metadata{}, nil, ErrNoEmbeddedContent
+	}
 }
 
 // GetSiteFile returns a regular file from the committed extracted ZIP site.
