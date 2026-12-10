@@ -129,7 +129,7 @@ For the following public GET and HEAD routes, let `R` be
 | `R/source` | Exact upload as a sandboxed attachment, including the original ZIP archive |
 | `R/files/{path}` | Exact extracted ZIP file with the same MIME and sandbox-or-download policy as management file reads |
 | `R/content/` and `R/content/{path}` | HTML/ZIP preview document and ZIP assets. A path ending in `/` selects that directory's `index.html` |
-| `R/review/stored-projection-v1` | Reserved revision-bound review representation. Returns `501 review_unavailable` for a retained revision until a projection adapter is supplied |
+| `R/review/stored-projection-v1` | Reserved revision-bound review representation. Returns `501 review_unavailable` pending the review shell’s integration with the internal adapter. [Stored HTML projection contract](HTML_PROJECTION.md) |
 
 Unknown revisions, files and transformation versions return 404. Supported
 relative ZIP URLs, including nested links, module imports and assets, resolve

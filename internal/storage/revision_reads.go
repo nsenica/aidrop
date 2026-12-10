@@ -144,7 +144,11 @@ func validateRevisionSlugs(project, artifact string) error {
 // readRevisionRecord requires the catalog lock plus the artifact lock, or
 // exclusive catalog ownership. An empty revision ID selects the current head.
 func (r *Repository) readRevisionRecord(project, artifact, revisionID string) (metadataRecord, error) {
-	head, index, err := r.readRevisionIndex(project, artifact)
+	return r.readRevisionRecordWith(project, artifact, revisionID, readRegularRevisionFile)
+}
+
+func (r *Repository) readRevisionRecordWith(project, artifact, revisionID string, read func(string) ([]byte, error)) (metadataRecord, error) {
+	head, index, err := r.readRevisionIndexWith(project, artifact, read)
 	if err != nil {
 		return metadataRecord{}, err
 	}
@@ -153,10 +157,14 @@ func (r *Repository) readRevisionRecord(project, artifact, revisionID string) (m
 	} else if !slices.Contains(index.IDs, revisionID) {
 		return metadataRecord{}, fmt.Errorf("%w: revision %q", ErrNotFound, revisionID)
 	}
-	return r.readRevisionManifest(project, artifact, head, revisionID)
+	return r.readRevisionManifestWith(project, artifact, head, revisionID, read)
 }
 
 func (r *Repository) readRevisionHead(project, artifact string) (revisionHead, error) {
+	return r.readRevisionHeadWith(project, artifact, readRegularRevisionFile)
+}
+
+func (r *Repository) readRevisionHeadWith(project, artifact string, read func(string) ([]byte, error)) (revisionHead, error) {
 	if r.closed {
 		return revisionHead{}, ErrClosed
 	}
@@ -171,7 +179,7 @@ func (r *Repository) readRevisionHead(project, artifact string) (revisionHead, e
 		revisionHead
 		IndexDigest json.RawMessage `json:"index_sha256"`
 	}
-	if err := readRevisionJSON(filepath.Join(artifactDir, revisionHeadName), &storedHead); err != nil {
+	if err := readRevisionJSONWith(filepath.Join(artifactDir, revisionHeadName), &storedHead, read); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			err = fmt.Errorf("%w: %s/%s", ErrNotFound, project, artifact)
 		}
@@ -191,7 +199,11 @@ func (r *Repository) readRevisionHead(project, artifact string) (revisionHead, e
 }
 
 func (r *Repository) readRevisionIndex(project, artifact string) (revisionHead, revisionIndex, error) {
-	head, err := r.readRevisionHead(project, artifact)
+	return r.readRevisionIndexWith(project, artifact, readRegularRevisionFile)
+}
+
+func (r *Repository) readRevisionIndexWith(project, artifact string, read func(string) ([]byte, error)) (revisionHead, revisionIndex, error) {
+	head, err := r.readRevisionHeadWith(project, artifact, read)
 	if err != nil {
 		return revisionHead{}, revisionIndex{}, err
 	}
@@ -199,7 +211,7 @@ func (r *Repository) readRevisionIndex(project, artifact string) (revisionHead, 
 	if err := requireRevisionDirectory(indexDir); err != nil {
 		return revisionHead{}, revisionIndex{}, err
 	}
-	body, err := readRegularRevisionFile(filepath.Join(indexDir, head.Latest+".json"))
+	body, err := read(filepath.Join(indexDir, head.Latest+".json"))
 	if err != nil {
 		return revisionHead{}, revisionIndex{}, requireRevisionPath(err)
 	}
@@ -240,6 +252,10 @@ func ValidRevisionID(id string) bool {
 
 // readRevisionManifest is called only after the caller has established membership.
 func (r *Repository) readRevisionManifest(project, artifact string, head revisionHead, id string) (metadataRecord, error) {
+	return r.readRevisionManifestWith(project, artifact, head, id, readRegularRevisionFile)
+}
+
+func (r *Repository) readRevisionManifestWith(project, artifact string, head revisionHead, id string, read func(string) ([]byte, error)) (metadataRecord, error) {
 	dir := r.payloadDir(project, artifact, id)
 	for _, path := range []string{filepath.Dir(dir), dir} {
 		if err := requireRevisionDirectory(path); err != nil {
@@ -247,7 +263,7 @@ func (r *Repository) readRevisionManifest(project, artifact string, head revisio
 		}
 	}
 	var revision Revision
-	if err := readRevisionJSON(filepath.Join(dir, revisionManifestName), &revision); err != nil {
+	if err := readRevisionJSONWith(filepath.Join(dir, revisionManifestName), &revision, read); err != nil {
 		return metadataRecord{}, requireRevisionPath(err)
 	}
 	record := metadataRecord{Metadata: revision.Metadata, PayloadID: id, revision: &revision}
@@ -308,7 +324,11 @@ func requireRevisionDirectory(path string) error {
 }
 
 func readRevisionJSON(path string, value any) error {
-	body, err := readRegularRevisionFile(path)
+	return readRevisionJSONWith(path, value, readRegularRevisionFile)
+}
+
+func readRevisionJSONWith(path string, value any, read func(string) ([]byte, error)) error {
+	body, err := read(path)
 	if err != nil {
 		return err
 	}

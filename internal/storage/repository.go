@@ -729,16 +729,7 @@ func (r *Repository) payloadDir(project, artifact, payloadID string) string {
 
 func (r *Repository) lockArtifact(project, artifact string, write bool) func() {
 	r.catalogMu.RLock()
-	key := project + "\x00" + artifact
-	r.locksMu.Lock()
-	lock := r.locks[key]
-	if lock == nil {
-		lock = &artifactLock{}
-		r.locks[key] = lock
-	}
-	lock.refs++
-	r.locksMu.Unlock()
-
+	lock, release := r.retainArtifactLock(project, artifact)
 	if write {
 		lock.mu.Lock()
 	} else {
@@ -750,13 +741,46 @@ func (r *Repository) lockArtifact(project, artifact string, write bool) func() {
 		} else {
 			lock.mu.RUnlock()
 		}
+		release()
+		r.catalogMu.RUnlock()
+	}
+}
+
+func (r *Repository) tryLockArtifactRead(project, artifact string) (func(), bool) {
+	if !r.catalogMu.TryRLock() {
+		return nil, false
+	}
+	lock, release := r.retainArtifactLock(project, artifact)
+	if !lock.mu.TryRLock() {
+		release()
+		r.catalogMu.RUnlock()
+		return nil, false
+	}
+	return func() {
+		lock.mu.RUnlock()
+		release()
+		r.catalogMu.RUnlock()
+	}, true
+}
+
+func (r *Repository) retainArtifactLock(project, artifact string) (*artifactLock, func()) {
+	key := project + "\x00" + artifact
+	r.locksMu.Lock()
+	lock := r.locks[key]
+	if lock == nil {
+		lock = &artifactLock{}
+		r.locks[key] = lock
+	}
+	lock.refs++
+	r.locksMu.Unlock()
+
+	return lock, func() {
 		r.locksMu.Lock()
 		lock.refs--
 		if lock.refs == 0 {
 			delete(r.locks, key)
 		}
 		r.locksMu.Unlock()
-		r.catalogMu.RUnlock()
 	}
 }
 
