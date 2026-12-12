@@ -132,6 +132,19 @@ type feedbackRequestState struct {
 	lease    *feedbackLease
 }
 
+type feedbackRequestBody struct {
+	io.ReadCloser
+	complete bool
+}
+
+func (b *feedbackRequestBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		b.complete = true
+	}
+	return n, err
+}
+
 func feedbackState(r *http.Request) (*feedbackRequestState, bool) {
 	state, ok := r.Context().Value(feedbackRequestKey{}).(*feedbackRequestState)
 	return state, ok
@@ -185,11 +198,26 @@ func (s *server) feedbackResponseBudget(next http.Handler) http.Handler {
 		controller := http.NewResponseController(w)
 		_ = controller.SetReadDeadline(workDeadline)
 		_ = controller.SetWriteDeadline(responseDeadline)
+		noBody := r.Body == nil || (r.ContentLength == 0 && len(r.TransferEncoding) == 0)
+		body := &feedbackRequestBody{
+			ReadCloser: r.Body,
+			complete:   noBody,
+		}
+		if !noBody {
+			r.Body = body
+		}
 		r = r.WithContext(context.WithValue(r.Context(), feedbackRequestKey{}, state))
 		defer func() {
-			// Flush before net/http performs its HTTP/1 request-body cleanup so early
-			// errors do not wait for an unread body to arrive.
+			// No handler work can read the request body after this point. Expire its
+			// deadline before flushing so net/http's HTTP/1 cleanup cannot hold the
+			// response or admission lease while draining an unread body.
+			if !body.complete {
+				_ = controller.SetReadDeadline(time.Now())
+			}
 			_ = controller.Flush()
+			if body.complete {
+				_ = controller.SetReadDeadline(time.Time{})
+			}
 			if state.lease != nil {
 				state.lease.done()
 			}

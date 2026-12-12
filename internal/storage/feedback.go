@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -246,7 +247,26 @@ func (w FeedbackWriter) write(project, artifact string, input FeedbackWrite, int
 	defer unlock()
 
 	ref := FeedbackArtifact{project, artifact, input.ArtifactID}
-	dir, head, index, snapshot, err := r.loadFeedbackLocked(ref)
+	storedProjectionCreate := intent.Action == FeedbackCreated && intent.Anchor != nil && intent.Anchor.Type == FeedbackStoredProjection
+	var dir string
+	var head revisionHead
+	var index revisionIndex
+	var snapshot *feedbackSnapshot
+	if storedProjectionCreate {
+		dir, head, index, snapshot, err = r.loadFeedbackProjectionLocked(ref)
+		if errors.Is(err, ErrHTMLMetadataLimit) {
+			result, handled, replayErr := r.replayStoredProjectionOperationLocked(ref, input, intent, author, w.channel)
+			if handled {
+				return result, replayErr
+			}
+			if replayErr != nil {
+				return FeedbackResult{}, replayErr
+			}
+			return FeedbackResult{}, ErrHTMLMetadataLimit
+		}
+	} else {
+		dir, head, index, snapshot, err = r.loadFeedbackLocked(ref)
+	}
 	if err != nil {
 		return FeedbackResult{}, err
 	}
@@ -289,7 +309,12 @@ func (w FeedbackWriter) write(project, artifact string, input FeedbackWrite, int
 	var commentID string
 	switch intent.Action {
 	case FeedbackCreated:
-		record, err := r.readRevisionManifest(project, artifact, head, input.RevisionID)
+		var record metadataRecord
+		if storedProjectionCreate {
+			record, err = r.readFeedbackProjectionManifestLocked(project, artifact, head, input.RevisionID)
+		} else {
+			record, err = r.readRevisionManifest(project, artifact, head, input.RevisionID)
+		}
 		if err != nil {
 			return FeedbackResult{}, err
 		}
@@ -389,4 +414,75 @@ func (r *Repository) loadFeedbackLocked(ref FeedbackArtifact) (string, revisionH
 	dir := filepath.Join(r.projectsDir, ref.Project, ref.Artifact)
 	snapshot, err := readFeedbackSnapshot(dir, head.ArtifactID, index.IDs)
 	return dir, head, index, snapshot, err
+}
+
+func (r *Repository) loadFeedbackProjectionLocked(ref FeedbackArtifact) (string, revisionHead, revisionIndex, *feedbackSnapshot, error) {
+	head, index, err := r.readFeedbackProjectionIndexLocked(ref.Project, ref.Artifact)
+	if err != nil {
+		return "", head, index, nil, err
+	}
+	if head.ArtifactID != ref.ArtifactID {
+		return "", head, index, nil, ErrFeedbackUnavailable
+	}
+	dir := filepath.Join(r.projectsDir, ref.Project, ref.Artifact)
+	snapshot, err := readFeedbackSnapshot(dir, head.ArtifactID, index.IDs)
+	return dir, head, index, snapshot, err
+}
+
+// replayStoredProjectionOperationLocked preserves retries for an already
+// committed operation when the current projection metadata exceeds the
+// adapter's read cap. It never accepts a new operation.
+func (r *Repository) replayStoredProjectionOperationLocked(ref FeedbackArtifact, input FeedbackWrite, intent feedbackIntent, author FeedbackAuthorInput, channel FeedbackChannel) (FeedbackResult, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), htmlWorkTimeout)
+	defer cancel()
+	head, err := r.readRevisionHeadWith(ref.Project, ref.Artifact, htmlProjectionMetadataReader(ctx))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return FeedbackResult{}, false, ErrHTMLBusy
+	}
+	if err != nil {
+		return FeedbackResult{}, false, err
+	}
+	if head.ArtifactID != ref.ArtifactID {
+		return FeedbackResult{}, true, ErrFeedbackUnavailable
+	}
+	dir := filepath.Join(r.projectsDir, ref.Project, ref.Artifact)
+	snapshot, err := readFeedbackSnapshotForReplay(dir, head.ArtifactID)
+	if err != nil {
+		return FeedbackResult{}, false, err
+	}
+	operation, exists := snapshot.Operations[input.OperationID]
+	if !exists {
+		return FeedbackResult{}, false, nil
+	}
+	if operation.Digest == "" {
+		if err := r.confirmFeedback(dir, input.OperationID); err != nil {
+			return FeedbackResult{}, true, err
+		}
+		return FeedbackResult{}, true, ErrFeedbackUnavailable
+	}
+	if operation.Sequence == 0 || operation.Sequence > uint64(len(snapshot.Events)) {
+		return FeedbackResult{}, true, corruptFeedback("invalid replay operation sequence")
+	}
+	event := snapshot.Events[operation.Sequence-1]
+	thread, exists := snapshot.Threads[event.ThreadID]
+	if !exists {
+		return FeedbackResult{}, true, corruptFeedback("replay operation has no thread")
+	}
+	intent.ArtifactID, intent.RevisionID = head.ArtifactID, input.RevisionID
+	intent.FeedbackAuthorInput, intent.Channel = author, channel
+	intent.Anchor = &thread.Context.Anchor
+	digest, err := intent.digest()
+	if err != nil {
+		return FeedbackResult{}, true, err
+	}
+	if operation.Digest != digest {
+		return FeedbackResult{}, true, ErrFeedbackConflict
+	}
+	if thread.RevisionID != input.RevisionID || event.Action != FeedbackCreated || event.SubmissionChannel != channel {
+		return FeedbackResult{}, true, corruptFeedback("replay intent disagrees with its event")
+	}
+	if err := r.confirmFeedback(dir, input.OperationID); err != nil {
+		return FeedbackResult{}, true, err
+	}
+	return snapshot.result(operation.Sequence), true, nil
 }

@@ -140,20 +140,7 @@ func (r *Repository) validateFeedbackHTMLSelectionLocked(ctx context.Context, re
 		dir: r.payloadDir(ref.Project, ref.Artifact, ref.RevisionID),
 	}
 	defer work.close()
-	boundedRecord, err := r.readRevisionRecordWith(ref.Project, ref.Artifact, ref.RevisionID, func(path string) ([]byte, error) {
-		limit := int64(maxHTMLIndexBytes)
-		switch filepath.Base(path) {
-		case revisionHeadName:
-			limit = maxHTMLHeadBytes
-		case revisionManifestName:
-			limit = maxHTMLManifestBytes
-		}
-		body, err := readHTMLMetadata(bounded, path, limit)
-		if errors.Is(err, htmlprojection.ErrLimit) {
-			return nil, ErrHTMLMetadataLimit
-		}
-		return body, err
-	})
+	boundedRecord, err := r.readRevisionRecordWith(ref.Project, ref.Artifact, ref.RevisionID, htmlProjectionMetadataReader(bounded))
 	if err != nil {
 		return htmlprojection.VerifiedSelection{}, err
 	}
@@ -394,6 +381,53 @@ func readHTMLMetadata(ctx context.Context, path string, limit int64) ([]byte, er
 		return nil, htmlprojection.ErrLimit
 	}
 	return readHTMLFileRange(ctx, path, stat, 0, int(stat.Size()))
+}
+
+func htmlProjectionMetadataReader(ctx context.Context) func(string) ([]byte, error) {
+	return func(path string) ([]byte, error) {
+		limit := int64(maxHTMLIndexBytes)
+		switch filepath.Base(path) {
+		case revisionHeadName:
+			limit = maxHTMLHeadBytes
+		case revisionManifestName:
+			limit = maxHTMLManifestBytes
+		}
+		body, err := readHTMLMetadata(ctx, path, limit)
+		if errors.Is(err, htmlprojection.ErrLimit) {
+			return nil, ErrHTMLMetadataLimit
+		}
+		return body, err
+	}
+}
+
+// readFeedbackProjectionIndexLocked applies the adapter's head and index caps
+// before the feedback writer allocates or decodes either metadata file.
+func (r *Repository) readFeedbackProjectionIndexLocked(project, artifact string) (revisionHead, revisionIndex, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), htmlWorkTimeout)
+	defer cancel()
+	head, index, err := r.readRevisionIndexWith(project, artifact, htmlProjectionMetadataReader(ctx))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return revisionHead{}, revisionIndex{}, ErrHTMLBusy
+	}
+	return head, index, err
+}
+
+// readFeedbackProjectionManifestLocked applies the same adapter caps to the
+// selected retained revision before decoding its manifest.
+func (r *Repository) readFeedbackProjectionManifestLocked(project, artifact string, head revisionHead, revisionID string) (metadataRecord, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), htmlWorkTimeout)
+	defer cancel()
+	record, err := r.readRevisionManifestWith(project, artifact, head, revisionID, htmlProjectionMetadataReader(ctx))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return metadataRecord{}, ErrHTMLBusy
+	}
+	if err != nil {
+		return metadataRecord{}, err
+	}
+	if len(record.revision.Files) > maxHTMLManifestFiles {
+		return metadataRecord{}, ErrHTMLMetadataLimit
+	}
+	return record, nil
 }
 
 func readHTMLFileRange(ctx context.Context, path string, before os.FileInfo, start int64, length int) ([]byte, error) {

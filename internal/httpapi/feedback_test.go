@@ -38,6 +38,46 @@ func newFeedbackTestService(t *testing.T, origins ...string) (http.Handler, *sto
 	return NewHandler(config.Config{BearerToken: feedbackTestToken, AllowedOrigins: origins}, repository), repository
 }
 
+type feedbackListenerProxy struct {
+	baseURL string
+	client  *http.Client
+}
+
+func (p feedbackListenerProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	request, err := http.NewRequestWithContext(r.Context(), r.Method, p.baseURL+r.URL.RequestURI(), r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "test_transport_error", "could not create listener request")
+		return
+	}
+	request.Header = r.Header.Clone()
+	request.ContentLength = r.ContentLength
+	request.TransferEncoding = append([]string(nil), r.TransferEncoding...)
+	if r.Host != "" {
+		request.Host = r.Host
+	}
+	response, err := p.client.Do(request)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "test_transport_error", "loopback listener request failed")
+		return
+	}
+	defer response.Body.Close()
+	for key, values := range response.Header {
+		for _, value := range values {
+			w.Header().Add(key, value)
+		}
+	}
+	w.WriteHeader(response.StatusCode)
+	_, _ = io.Copy(w, response.Body)
+}
+
+func newFeedbackTestServiceOverListener(t *testing.T, origins ...string) (http.Handler, *storage.Repository) {
+	t.Helper()
+	handler, repository := newFeedbackTestService(t, origins...)
+	listener := httptest.NewServer(handler)
+	t.Cleanup(listener.Close)
+	return feedbackListenerProxy{baseURL: listener.URL, client: listener.Client()}, repository
+}
+
 func uploadFeedbackTestArtifact(t *testing.T, handler http.Handler, method, project, artifact, mediaType string, source []byte) storage.Metadata {
 	t.Helper()
 	request := httptest.NewRequest(method, "/api/v1/projects/"+project+"/artifacts/"+artifact, bytes.NewReader(source))
@@ -79,7 +119,7 @@ func feedbackResultFrom(t *testing.T, response *httptest.ResponseRecorder) stora
 }
 
 func TestPublicFeedbackRESTAcrossRetainedRevisions(t *testing.T) {
-	handler, repository := newFeedbackTestService(t)
+	handler, repository := newFeedbackTestServiceOverListener(t)
 	markdown := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "notes", "text/markdown", []byte("# Notes\n\nOriginal text.\n"))
 	updated := uploadFeedbackTestArtifact(t, handler, http.MethodPut, "demo", "notes", "text/markdown", []byte("# Notes v2\n\nUpdated text.\n"))
 	archive := makeTestZIP(t, map[string][]byte{"index.html": []byte("<h1>Unique Selection</h1>")})
@@ -314,7 +354,7 @@ func TestPublicFeedbackRESTAcrossRetainedRevisions(t *testing.T) {
 }
 
 func TestFeedbackCompactPaginationAcrossScopedViews(t *testing.T) {
-	handler, _ := newFeedbackTestService(t)
+	handler, _ := newFeedbackTestServiceOverListener(t)
 	r1 := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "paged", "text/markdown", []byte("# Revision one\n"))
 	_ = uploadFeedbackTestArtifact(t, handler, http.MethodPut, "demo", "paged", "text/markdown", []byte("# Revision two\n"))
 	base := "/api/v1/review/projects/demo/artifacts/paged"
@@ -424,7 +464,7 @@ func TestFeedbackCompactPaginationAcrossScopedViews(t *testing.T) {
 }
 
 func TestFeedbackStrictSchemasQueriesAndBounds(t *testing.T) {
-	handler, _ := newFeedbackTestService(t)
+	handler, _ := newFeedbackTestServiceOverListener(t)
 	metadata := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "notes", "text/markdown", []byte("# Notes\n"))
 	base := "/api/v1/review/projects/demo/artifacts/notes"
 	valid := storage.CreateFeedbackInput{
@@ -559,7 +599,7 @@ func TestFeedbackHTMLMetadataLimitHasStableUnavailableError(t *testing.T) {
 }
 
 func TestFeedbackOriginsModerationAndManagementBoundary(t *testing.T) {
-	handler, _ := newFeedbackTestService(t, "https://review.example")
+	handler, _ := newFeedbackTestServiceOverListener(t, "https://review.example")
 	metadata := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "notes", "text/markdown", []byte("# Notes\n"))
 	base := "/api/v1/review/projects/demo/artifacts/notes"
 	input := storage.CreateFeedbackInput{
@@ -960,6 +1000,19 @@ func TestFeedbackEarlyRejectionFlushesBeforeUnreadHTTPBody(t *testing.T) {
 	oldBudget := feedbackBudget
 	feedbackBudget = 500 * time.Millisecond
 	t.Cleanup(func() { feedbackBudget = oldBudget })
+	var held []func()
+	for i := 0; i < feedbackActiveLimit-1; i++ {
+		release, ok := processFeedbackGate.acquire(time.Now().Add(time.Second))
+		if !ok {
+			t.Fatalf("could not reserve feedback slot %d", i+1)
+		}
+		held = append(held, release)
+	}
+	t.Cleanup(func() {
+		for _, release := range held {
+			release()
+		}
+	})
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
@@ -968,26 +1021,90 @@ func TestFeedbackEarlyRejectionFlushesBeforeUnreadHTTPBody(t *testing.T) {
 	}
 	defer conn.Close()
 	started := time.Now()
-	partialRequest := "PATCH /api/v1/projects/demo/artifacts/early/feedback/threads/" + strings.Repeat("a", 32) + " HTTP/1.1\r\n" +
-		"Host: service\r\nOrigin: https://review.example\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n" +
-		`{"artifact_id":"`
+	partialRequest := "POST /api/v1/review/projects/demo/artifacts/early/feedback HTTP/1.1\r\n" +
+		"Host: service\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\nx"
 	if _, err := io.WriteString(conn, partialRequest); err != nil {
 		t.Fatal(err)
 	}
 	if err := conn.SetReadDeadline(time.Now().Add(feedbackBudget / 2)); err != nil {
 		t.Fatal(err)
 	}
-	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPatch})
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
 	if err != nil {
-		t.Fatalf("early authentication response was not flushed before the body deadline: %v", err)
+		t.Fatalf("admitted early validation response was not flushed before the body deadline: %v", err)
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(response.Body)
-	if response.StatusCode != http.StatusUnauthorized || !bytes.Contains(body, []byte("unauthorized")) {
-		t.Fatalf("early auth response = %d, %s", response.StatusCode, body)
+	if response.StatusCode != http.StatusUnsupportedMediaType || !bytes.Contains(body, []byte("unsupported_media_type")) {
+		t.Fatalf("admitted early validation response = %d, %s", response.StatusCode, body)
 	}
 	if elapsed := time.Since(started); elapsed >= feedbackBudget/2 {
 		t.Fatalf("early rejection waited %s for the unread HTTP body", elapsed)
+	}
+	conn.Close()
+	check, err := server.Client().Get(server.URL + "/api/v1/review/projects/demo/artifacts/early/summary")
+	if err != nil {
+		t.Fatalf("request after early rejection: %v", err)
+	}
+	defer check.Body.Close()
+	if check.StatusCode != http.StatusOK {
+		checkBody, _ := io.ReadAll(check.Body)
+		t.Fatalf("admission lease was not released after early rejection: %d, %s", check.StatusCode, checkBody)
+	}
+}
+
+func TestFeedbackKeepAliveAfterConsumedBody(t *testing.T) {
+	handler, _ := newFeedbackTestService(t)
+	metadata := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "keep-alive", "text/markdown", []byte("# Keep alive\n"))
+	oldBudget := feedbackBudget
+	feedbackBudget = 300 * time.Millisecond
+	t.Cleanup(func() { feedbackBudget = oldBudget })
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	input := storage.CreateFeedbackInput{
+		FeedbackWrite: storage.FeedbackWrite{ArtifactID: metadata.ArtifactID, RevisionID: metadata.RevisionID, OperationID: strings.Repeat("e", 32)},
+		Anchor:        storage.FeedbackAnchor{Type: storage.FeedbackRevisionOnly},
+		Body:          "keep the completed HTTP/1 connection reusable",
+	}
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/review/projects/demo/artifacts/keep-alive"
+	request := fmt.Sprintf("POST %s/feedback HTTP/1.1\r\nHost: service\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", path, len(body), body)
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	created, err := http.ReadResponse(reader, &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("first feedback response: %v", err)
+	}
+	createdBody, readErr := io.ReadAll(created.Body)
+	_ = created.Body.Close()
+	if readErr != nil || created.StatusCode != http.StatusCreated {
+		t.Fatalf("first feedback response = %d, %s, %v", created.StatusCode, createdBody, readErr)
+	}
+	time.Sleep(feedbackBudget)
+	if _, err := io.WriteString(conn, "GET "+path+"/summary HTTP/1.1\r\nHost: service\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("write keep-alive follow-up: %v", err)
+	}
+	summary, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("follow-up request did not reuse the completed connection: %v", err)
+	}
+	defer summary.Body.Close()
+	summaryBody, _ := io.ReadAll(summary.Body)
+	if summary.StatusCode != http.StatusOK || !bytes.Contains(summaryBody, []byte(`"thread_count":1`)) {
+		t.Fatalf("keep-alive summary = %d, %s", summary.StatusCode, summaryBody)
 	}
 }
 

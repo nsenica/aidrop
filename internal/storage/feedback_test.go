@@ -391,6 +391,19 @@ func TestFeedbackStoredProjectionHonorsRetainedMetadataCaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	input := CreateFeedbackInput{
+		FeedbackWrite: FeedbackWrite{ArtifactID: ref.ArtifactID, RevisionID: ref.RevisionID, OperationID: fmt.Sprintf("%032x", 77)},
+		Anchor: FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &FeedbackStoredSelection{
+			FilePath: projection.Path, FileSHA256: projection.SHA256,
+			MappingVersion: projection.Version, Units: projection.Units,
+			Start: 0, End: 8, Quote: "retained",
+		}},
+		Body: "must respect projection metadata bound",
+	}
+	created, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, input)
+	if err != nil {
+		t.Fatalf("initial stored projection = %v", err)
+	}
 	index := revisionIndex{ArtifactID: ref.ArtifactID}
 	for next := 1; len(index.IDs) < 32_000; next++ {
 		id := fmt.Sprintf("%032x", next)
@@ -426,17 +439,19 @@ func TestFeedbackStoredProjectionHonorsRetainedMetadataCaps(t *testing.T) {
 	if _, _, err := r.GetRevision(ref.Project, ref.Artifact, ref.RevisionID); err != nil {
 		t.Fatalf("ordinary pinned revision read rejected retained index: %v", err)
 	}
-	input := CreateFeedbackInput{
-		FeedbackWrite: FeedbackWrite{ArtifactID: ref.ArtifactID, RevisionID: ref.RevisionID, OperationID: fmt.Sprintf("%032x", 77)},
-		Anchor: FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &FeedbackStoredSelection{
-			FilePath: projection.Path, FileSHA256: projection.SHA256,
-			MappingVersion: projection.Version, Units: projection.Units,
-			Start: 0, End: 8, Quote: "retained",
-		}},
-		Body: "must respect projection metadata bound",
+	replayed, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, input)
+	if err != nil || replayed.Sequence != created.Sequence || replayed.ThreadID != created.ThreadID {
+		t.Fatalf("identical stored projection retry above adapter metadata cap = %+v, %v", replayed, err)
 	}
-	if _, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, input); !errors.Is(err, ErrHTMLMetadataLimit) {
-		t.Fatalf("stored projection above adapter metadata cap = %v, want explicit metadata-limit error", err)
+	conflictingReplay := input
+	conflictingReplay.Body += " changed"
+	if _, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, conflictingReplay); !errors.Is(err, ErrFeedbackConflict) {
+		t.Fatalf("conflicting stored projection retry above adapter metadata cap = %v, want operation conflict", err)
+	}
+	newOperation := input
+	newOperation.OperationID = fmt.Sprintf("%032x", 78)
+	if _, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, newOperation); !errors.Is(err, ErrHTMLMetadataLimit) {
+		t.Fatalf("new stored projection above adapter metadata cap = %v, want explicit metadata-limit error", err)
 	}
 }
 

@@ -69,31 +69,69 @@ func emptyFeedback(artifactID string) *feedbackSnapshot {
 }
 
 func readFeedbackSnapshot(dir, artifactID string, revisions []string) (*feedbackSnapshot, error) {
-	data, err := readRegularRevisionFile(filepath.Join(dir, feedbackName))
-	if errors.Is(err, fs.ErrNotExist) {
-		snapshot := emptyFeedback(artifactID)
-		snapshot.setRetainedRevisions(revisions)
-		return snapshot, nil
-	}
+	snapshot, missing, err := readFeedbackSnapshotData(dir, artifactID)
 	if err != nil {
 		return nil, err
 	}
+	if missing {
+		snapshot.setRetainedRevisions(revisions)
+		return snapshot, nil
+	}
+	if err := snapshot.validate(artifactID, revisions); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+// readFeedbackSnapshotForReplay checks snapshot-internal consistency without
+// requiring the retained index. Callers may use it only for no-op replay after
+// the bounded index read fails, never to authorize a new operation.
+func readFeedbackSnapshotForReplay(dir, artifactID string) (*feedbackSnapshot, error) {
+	snapshot, missing, err := readFeedbackSnapshotData(dir, artifactID)
+	if err != nil {
+		return nil, err
+	}
+	if missing {
+		return snapshot, nil
+	}
+	revisions := make([]string, 0, len(snapshot.Threads))
+	seen := make(map[string]struct{}, len(snapshot.Threads))
+	for _, thread := range snapshot.Threads {
+		if !ValidRevisionID(thread.RevisionID) {
+			return nil, corruptFeedback("invalid replay thread revision")
+		}
+		if _, ok := seen[thread.RevisionID]; !ok {
+			seen[thread.RevisionID] = struct{}{}
+			revisions = append(revisions, thread.RevisionID)
+		}
+	}
+	if err := snapshot.validate(artifactID, revisions); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+func readFeedbackSnapshotData(dir, artifactID string) (*feedbackSnapshot, bool, error) {
+	data, err := readRegularRevisionFile(filepath.Join(dir, feedbackName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return emptyFeedback(artifactID), true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
 	if !utf8.Valid(data) || !validFeedbackUnicodeEscapes(data) {
-		return nil, corruptFeedback("malformed snapshot Unicode")
+		return nil, false, corruptFeedback("malformed snapshot Unicode")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var snapshot feedbackSnapshot
 	if err := decoder.Decode(&snapshot); err != nil {
-		return nil, corruptFeedback("invalid snapshot JSON")
+		return nil, false, corruptFeedback("invalid snapshot JSON")
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return nil, corruptFeedback("unexpected data after snapshot")
+		return nil, false, corruptFeedback("unexpected data after snapshot")
 	}
-	if err := snapshot.validate(artifactID, revisions); err != nil {
-		return nil, err
-	}
-	return &snapshot, nil
+	return &snapshot, false, nil
 }
 
 func corruptFeedback(reason string) error {
