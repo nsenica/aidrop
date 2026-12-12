@@ -119,6 +119,33 @@ func TestHTMLProjectionIsInertAndEntitySplitsFail(t *testing.T) {
 	}
 }
 
+func TestHTMLNumericReferencesAreScalarExactAndKeepSourceContributions(t *testing.T) {
+	source := []byte("<p>&#65; &#x1F600; &#X42;</p>")
+	index, err := Build(t.Context(), sourceFile(source), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := index.Projection().Blocks[0].Text; got != "A \U0001f600 B" {
+		t.Fatalf("numeric projection = %q", got)
+	}
+	for _, test := range []struct {
+		quote, raw string
+	}{
+		{"A", "&#65;"},
+		{"\U0001f600", "&#x1F600;"},
+		{"B", "&#X42;"},
+	} {
+		matches, err := index.Match(t.Context(), test.quote)
+		if err != nil || len(matches) != 1 || matches[0].ExactRawQuote != nil || len(matches[0].Contributions) != 1 {
+			t.Fatalf("numeric match %q = %+v, %v", test.quote, matches, err)
+		}
+		span := matches[0].Contributions[0]
+		if string(source[span.Start:span.End]) != test.raw {
+			t.Fatalf("numeric source contribution = %q, want %q", source[span.Start:span.End], test.raw)
+		}
+	}
+}
+
 func TestHTMLProjectionRejectsUnsupportedAndBoundedInputs(t *testing.T) {
 	for _, test := range []struct {
 		name, source string
@@ -144,6 +171,15 @@ func TestHTMLProjectionRejectsUnsupportedAndBoundedInputs(t *testing.T) {
 		{"declared_legacy_encoding", "<html><head><meta charset=windows-1252></head><body><p>ascii</p></body></html>", ErrEncoding},
 		{"legacy_http_equiv", "<html><head><meta http-equiv=content-type content='text/html; charset=shift_jis'></head><body><p>ascii</p></body></html>", ErrEncoding},
 		{"invalid_numeric_entity", "<p>&#xD800;</p>", ErrEncoding},
+		{"numeric_zero", "<p>&#0;</p>", ErrEncoding},
+		{"numeric_above_unicode", "<p>&#x110000;</p>", ErrEncoding},
+		{"numeric_c1_hex_recovery", "<p>&#x80;</p>", ErrEncoding},
+		{"numeric_c1_decimal_recovery", "<p>&#128;</p>", ErrEncoding},
+		{"numeric_c1_control", "<p>&#x81;</p>", ErrEncoding},
+		{"numeric_bad_hex", "<p>&#xG;</p>", ErrUnsupported},
+		{"numeric_decimal_sign", "<p>&#+65;</p>", ErrUnsupported},
+		{"numeric_hex_sign", "<p>&#x+41;</p>", ErrUnsupported},
+		{"numeric_missing_semicolon", "<p>&#65</p>", ErrUnsupported},
 		{"source_size", strings.Repeat(" ", MaxFileBytes+1), ErrLimit},
 		{"token_size", "<p>" + strings.Repeat("x", maxTokenBytes+1) + "</p>", ErrLimit},
 		{"text_size", strings.Repeat("<p>"+strings.Repeat("x", maxTextBytes/4)+"</p>", 5), ErrLimit},

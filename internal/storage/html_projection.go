@@ -103,6 +103,9 @@ func (r *Repository) LoadHTMLProjection(ctx context.Context, ref HTMLRevision, p
 	return index.Projection(), work.ctx.Err()
 }
 
+// ValidateHTMLSelection rebuilds and checks a stored selection under its own
+// bounded artifact read lock. A concurrent artifact or feedback write can make
+// the nonblocking lock unavailable, reported as ErrHTMLBusy.
 func (r *Repository) ValidateHTMLSelection(ctx context.Context, ref HTMLRevision, selection htmlprojection.Selection) (htmlprojection.VerifiedSelection, error) {
 	if !validHTMLPath(selection.Path) || selection.ArtifactID != ref.ArtifactID || selection.RevisionID != ref.RevisionID ||
 		!validSHA256(selection.SHA256) || selection.Version != htmlprojection.Version || selection.Units != htmlprojection.Units ||
@@ -142,7 +145,9 @@ type HTMLSourceExcerpt struct {
 }
 
 // ReadHTMLSource reads a bounded byte range, which can include partial UTF-8
-// sequences. Callers must decode or display it as untrusted raw data.
+// sequences. It resolves membership through this adapter's metadata caps, which
+// are separate from the existing pinned original-source read path. Callers must
+// decode or display the result as untrusted raw data.
 func (r *Repository) ReadHTMLSource(ctx context.Context, ref HTMLRevision, path, digest string, start int64, limit int) (HTMLSourceExcerpt, error) {
 	if !validHTMLPath(path) || !validSHA256(digest) || start < 0 || limit < 1 || limit > maxHTMLExcerptBytes {
 		return HTMLSourceExcerpt{}, ErrHTMLRange

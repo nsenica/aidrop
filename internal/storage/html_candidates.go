@@ -50,7 +50,9 @@ type HTMLCandidateContinuation struct {
 	quote          string
 	singleFile     bool
 	path           string
-	next, searched int
+	next, examined int
+	searched       int
+	workLimited    bool
 	firstGap       *HTMLCandidateGap
 	matches        []htmlprojection.VerifiedSelection
 }
@@ -88,7 +90,7 @@ func (r *Repository) scanHTMLCandidates(ctx context.Context, state HTMLCandidate
 		case errors.Is(err, htmlprojection.ErrLimit):
 			return state.result(HTMLCandidateIncomplete, false, "metadata_limit", false)
 		default:
-			return HTMLCandidateResult{Status: HTMLCandidateUnavailable, Reason: htmlCandidateReason(err)}
+			return state.result(HTMLCandidateUnavailable, false, htmlCandidateReason(err), false)
 		}
 	}
 	defer work.close()
@@ -103,27 +105,40 @@ func (r *Repository) scanHTMLCandidates(ctx context.Context, state HTMLCandidate
 		if err := work.ctx.Err(); err != nil {
 			return state.result(HTMLCandidateIncomplete, false, htmlCandidateReason(err), true)
 		}
+		if state.examined <= state.next {
+			state.examined = state.next + 1
+		}
 		path := paths[state.next]
 		index, err := work.build(path)
 		var matches []htmlprojection.VerifiedSelection
 		if err == nil {
 			matches, err = index.Match(work.ctx, state.quote)
 		}
+		state.matches = appendHTMLCandidateMatches(state.matches, matches)
+		if len(state.matches) == 2 {
+			if err == nil {
+				state.searched++
+			}
+			return state.result(HTMLCandidateAmbiguous, false, "multiple_matches", false)
+		}
 		if ctxErr := work.ctx.Err(); ctxErr != nil {
 			return state.result(HTMLCandidateIncomplete, false, htmlCandidateReason(ctxErr), true)
 		}
-		state.next++
-		if err != nil {
+		if err != nil && !htmlRetryable(err) {
 			if state.firstGap == nil {
 				state.firstGap = &HTMLCandidateGap{Path: path, Reason: htmlCandidateReason(err)}
 			}
+			if errors.Is(err, htmlprojection.ErrLimit) {
+				state.workLimited = true
+			}
+			state.next++
 			continue
 		}
-		state.searched++
-		state.matches = append(state.matches, matches[:min(len(matches), 2-len(state.matches))]...)
-		if len(state.matches) == 2 {
-			return state.result(HTMLCandidateAmbiguous, false, "multiple_matches", false)
+		if err != nil {
+			return state.result(HTMLCandidateIncomplete, false, htmlCandidateReason(err), true)
 		}
+		state.searched++
+		state.next++
 	}
 	if err := work.ctx.Err(); err != nil {
 		return state.result(HTMLCandidateIncomplete, false, htmlCandidateReason(err), true)
@@ -131,8 +146,12 @@ func (r *Repository) scanHTMLCandidates(ctx context.Context, state HTMLCandidate
 	switch {
 	case state.next < len(paths):
 		return state.result(HTMLCandidateIncomplete, false, "file_batch_limit", true)
-	case state.firstGap != nil && state.searched == 0:
+	case state.firstGap != nil && state.searched == 0 && !state.workLimited:
 		return state.result(HTMLCandidateUnavailable, false, state.firstGap.Reason, false)
+	case state.workLimited && state.firstGap != nil && state.firstGap.Reason == "file_work_limit":
+		return state.result(HTMLCandidateIncomplete, false, "file_work_limit", false)
+	case state.workLimited:
+		return state.result(HTMLCandidateIncomplete, false, "source_gap", false)
 	case state.firstGap != nil:
 		return state.result(HTMLCandidateIncomplete, false, "source_gap", false)
 	case len(state.matches) == 1:
@@ -145,7 +164,7 @@ func (r *Repository) scanHTMLCandidates(ctx context.Context, state HTMLCandidate
 func (s HTMLCandidateContinuation) result(status HTMLCandidateStatus, complete bool, reason string, resume bool) HTMLCandidateResult {
 	result := HTMLCandidateResult{
 		Status: status, Complete: complete, Reason: reason,
-		Matches: cloneHTMLMatches(s.matches), FilesExamined: s.next, FilesSearched: s.searched,
+		Matches: cloneHTMLMatches(s.matches), FilesExamined: s.examined, FilesSearched: s.searched,
 	}
 	if s.firstGap != nil {
 		gap := *s.firstGap
@@ -155,6 +174,29 @@ func (s HTMLCandidateContinuation) result(status HTMLCandidateStatus, complete b
 		result.Continuation = &s
 	}
 	return result
+}
+
+func appendHTMLCandidateMatches(existing, incoming []htmlprojection.VerifiedSelection) []htmlprojection.VerifiedSelection {
+	if len(incoming) == 0 {
+		return existing
+	}
+	// A deadline continuation retries its current file from the beginning.
+	// Keep partial results from that attempt without duplicating them on retry.
+	matches := cloneHTMLMatches(existing)
+	for _, candidate := range incoming {
+		duplicate := false
+		for _, current := range matches {
+			if current.File == candidate.File && current.Version == candidate.Version && current.Units == candidate.Units &&
+				current.Start == candidate.Start && current.End == candidate.End && current.Quote == candidate.Quote {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate && len(matches) < 2 {
+			matches = append(matches, cloneHTMLMatches([]htmlprojection.VerifiedSelection{candidate})[0])
+		}
+	}
+	return matches
 }
 
 // Returned matches and their ranges are writable by callers. A checkpoint

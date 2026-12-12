@@ -119,6 +119,111 @@ func TestHTMLCandidateContinuationAndIncompleteCoverage(t *testing.T) {
 	}
 }
 
+func TestHTMLCandidateWorkLimitPreservesVerifiedMatches(t *testing.T) {
+	partial := []byte("<p>≂ " + strings.Repeat("<span>"+strings.Repeat("&NotEqualTilde;", 1050)+"</span>", 4) + "</p>")
+	for _, test := range []struct {
+		name         string
+		files        map[string][]byte
+		wantStatus   HTMLCandidateStatus
+		wantCount    int
+		wantExamined int
+		wantSearched int
+	}{
+		{
+			name: "one verified match remains incomplete",
+			files: map[string][]byte{
+				"00-partial.html": partial,
+				"index.html":      []byte("<p>other</p>"),
+			},
+			wantStatus:   HTMLCandidateIncomplete,
+			wantCount:    1,
+			wantExamined: 2,
+			wantSearched: 1,
+		},
+		{
+			name: "two verified matches establish ambiguity",
+			files: map[string][]byte{
+				"00-partial.html": partial,
+				"index.html":      []byte("<p>other</p>"),
+				"99-match.html":   []byte("<p>≂</p>"),
+			},
+			wantStatus:   HTMLCandidateAmbiguous,
+			wantCount:    2,
+			wantExamined: 2,
+			wantSearched: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r, _ := newHTMLRepository(t)
+			ref := createHTMLSite(t, r, test.files)
+			result, err := r.FindHTMLCandidates(t.Context(), ref, HTMLCandidateQuery{Quote: "≂"})
+			if err != nil || result.Status != test.wantStatus || result.Complete || len(result.Matches) != test.wantCount {
+				t.Fatalf("candidate result = %+v, %v", result, err)
+			}
+			if result.FirstGap == nil || result.FirstGap.Path != "00-partial.html" || result.FirstGap.Reason != "file_work_limit" {
+				t.Fatalf("first gap = %+v", result.FirstGap)
+			}
+			if result.Matches[0].Path != "00-partial.html" || len(result.Matches[0].Contributions) != 1 {
+				t.Fatalf("partial verified match = %+v", result.Matches[0])
+			}
+			span := result.Matches[0].Contributions[0]
+			if string(partial[span.Start:span.End]) != "≂" || result.Matches[0].ExactRawQuote == nil {
+				t.Fatalf("partial match contribution = %+v", result.Matches[0])
+			}
+			if test.wantStatus == HTMLCandidateIncomplete && (result.Reason != "file_work_limit" || result.Continuation != nil) {
+				t.Fatalf("terminal work limit result = %+v", result)
+			}
+			if test.wantStatus == HTMLCandidateAmbiguous && (result.Reason != "multiple_matches" || result.Continuation != nil || result.Matches[1].Path != "99-match.html") {
+				t.Fatalf("partial ambiguity result = %+v", result)
+			}
+			if result.FilesExamined != test.wantExamined || result.FilesSearched != test.wantSearched {
+				t.Fatalf("files examined/searched = %d/%d, want %d/%d", result.FilesExamined, result.FilesSearched, test.wantExamined, test.wantSearched)
+			}
+		})
+	}
+}
+
+func TestHTMLCandidateContinuationRetainsPartialMatches(t *testing.T) {
+	partial := []byte("<p>≂ " + strings.Repeat("<span>"+strings.Repeat("&NotEqualTilde;", 1050)+"</span>", 4) + "</p>")
+	other := []byte("<p>other</p>")
+	r, _ := newHTMLRepository(t)
+	ref := createHTMLSite(t, r, map[string][]byte{
+		"00-partial.html": partial,
+		"01-empty.html":   other,
+		"02-empty.html":   other,
+		"03-empty.html":   other,
+		"04-empty.html":   other,
+		"99-match.html":   []byte("<p>≂</p>"),
+		"index.html":      other,
+	})
+	first, err := r.FindHTMLCandidates(t.Context(), ref, HTMLCandidateQuery{Quote: "≂"})
+	if err != nil || first.Status != HTMLCandidateIncomplete || first.Complete || first.Reason != "file_batch_limit" ||
+		first.Continuation == nil || len(first.Matches) != 1 || first.FilesExamined != maxHTMLCandidateFiles || first.FilesSearched != maxHTMLCandidateFiles-1 {
+		t.Fatalf("first candidate page = %+v, %v", first, err)
+	}
+	if first.FirstGap == nil || first.FirstGap.Path != "00-partial.html" || first.FirstGap.Reason != "file_work_limit" {
+		t.Fatalf("first page gap = %+v", first.FirstGap)
+	}
+
+	second, err := r.ContinueHTMLCandidates(t.Context(), first.Continuation)
+	if err != nil || second.Status != HTMLCandidateAmbiguous || second.Complete || second.Reason != "multiple_matches" ||
+		second.Continuation != nil || len(second.Matches) != 2 || second.Matches[0].Path != "00-partial.html" || second.Matches[1].Path != "99-match.html" {
+		t.Fatalf("continued candidate result = %+v, %v", second, err)
+	}
+	if second.FirstGap == nil || second.FirstGap.Path != "00-partial.html" || second.FilesExamined != 6 || second.FilesSearched != 5 {
+		t.Fatalf("continued gap/counts = %+v", second)
+	}
+	if err := r.DeleteArtifact(ref.Project, ref.Artifact); err != nil {
+		t.Fatal(err)
+	}
+	unavailable, err := r.ContinueHTMLCandidates(t.Context(), first.Continuation)
+	if err != nil || unavailable.Status != HTMLCandidateUnavailable || unavailable.Complete || unavailable.Continuation != nil ||
+		unavailable.Reason != "source_unavailable" || len(unavailable.Matches) != 1 || unavailable.Matches[0].Path != "00-partial.html" ||
+		unavailable.FilesExamined != maxHTMLCandidateFiles || unavailable.FirstGap == nil || unavailable.FirstGap.Reason != "file_work_limit" {
+		t.Fatalf("unavailable continuation lost its verified prefix: %+v, %v", unavailable, err)
+	}
+}
+
 func TestHTMLDiscoveryAndRawRangeStayLazy(t *testing.T) {
 	r, _ := newHTMLRepository(t)
 	raw := []byte("<p>" + strings.Repeat("x", 2<<20) + "</p>")
@@ -218,11 +323,19 @@ func TestHTMLUnavailableOriginalAndStaleArtifact(t *testing.T) {
 func TestHTMLMetadataAndConcurrencyLimits(t *testing.T) {
 	r, _ := newHTMLRepository(t)
 	ref := createHTMLSite(t, r, map[string][]byte{"index.html": []byte("<p>read</p>")})
+	projection, err := r.LoadHTMLProjection(t.Context(), ref, "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := htmlprojection.Selection{
+		File: projection.File, Version: projection.Version, Units: projection.Units,
+		Start: 0, End: 4, Quote: "read",
+	}
 	unlock := r.lockArtifact(ref.Project, ref.Artifact, true)
-	_, err := r.LoadHTMLProjection(t.Context(), ref, "index.html")
+	_, err = r.ValidateHTMLSelection(t.Context(), ref, selection)
 	unlock()
 	if !errors.Is(err, ErrHTMLBusy) {
-		t.Fatalf("write lock contention = %v", err)
+		t.Fatalf("validator under feedback write lock = %v", err)
 	}
 
 	for range maxHTMLWork {

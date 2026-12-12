@@ -330,21 +330,49 @@ func characterReference(raw string) (int, string, error) {
 		return 0, "", ErrUnsupported
 	}
 	reference := raw[:end+1]
+	var numeric rune
+	if reference[1] == '#' {
+		value, err := parseNumericReference(reference)
+		if err != nil {
+			return 0, "", err
+		}
+		numeric = value
+	}
 	decoded := stdhtml.UnescapeString(reference)
 	if decoded == reference || utf8.RuneCountInString(decoded) > 2 {
 		return 0, "", ErrUnsupported
 	}
-	if raw[1] == '#' {
-		digits, base := reference[2:end], 10
-		if strings.HasPrefix(digits, "x") || strings.HasPrefix(digits, "X") {
-			digits, base = digits[1:], 16
-		}
-		value, err := strconv.ParseUint(digits, base, 32)
-		if err != nil || value == 0 || value > utf8.MaxRune || value >= 0xd800 && value <= 0xdfff {
-			return 0, "", ErrEncoding
-		}
+	if numeric != 0 && decoded != string(numeric) {
+		// HTML numeric-reference recovery maps some values (for example 0x80)
+		// through Windows-1252. Keep the supported subset scalar-exact.
+		return 0, "", ErrEncoding
 	}
 	return end + 1, decoded, nil
+}
+
+func parseNumericReference(reference string) (rune, error) {
+	digits, base := reference[2:len(reference)-1], 10
+	if len(digits) > 0 && (digits[0] == 'x' || digits[0] == 'X') {
+		digits, base = digits[1:], 16
+	}
+	if digits == "" {
+		return 0, ErrUnsupported
+	}
+	for i := 0; i < len(digits); i++ {
+		b := digits[i]
+		valid := b >= '0' && b <= '9'
+		if base == 16 {
+			valid = valid || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F'
+		}
+		if !valid {
+			return 0, ErrUnsupported
+		}
+	}
+	value, err := strconv.ParseUint(digits, base, 32)
+	if err != nil || value == 0 || value > utf8.MaxRune || value >= 0xd800 && value <= 0xdfff {
+		return 0, ErrEncoding
+	}
+	return rune(value), nil
 }
 
 func isASCIILetterOrDigit(b byte) bool {
