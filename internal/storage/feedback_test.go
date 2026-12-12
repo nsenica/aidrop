@@ -238,24 +238,41 @@ func TestFeedbackAuthorAndStrictInputs(t *testing.T) {
 		anchorType string
 		selection  string
 		coordinate string
+		otherField string
 	}{
-		{"markdown source", "markdown_source", "markdown_source", "start_byte"},
-		{"markdown rendered", "markdown_rendered", "markdown_rendered", "start_utf16"},
-		{"stored projection", "stored_projection", "stored_projection", "start"},
+		{"markdown source", "markdown_source", "markdown_source", "start_byte", ""},
+		{"markdown rendered", "markdown_rendered", "markdown_rendered", "start_utf16", ""},
+		{"stored projection", "stored_projection", "stored_projection", "start", `"file_path":""`},
 	} {
 		t.Run(item.name+" required zero coordinate", func(t *testing.T) {
-			without := `{"anchor":{"type":"` + item.anchorType + `","` + item.selection + `":{}}}`
+			without := `{"anchor":{"type":"` + item.anchorType + `","` + item.selection + `":{` + item.otherField + `}}}`
 			var missing CreateFeedbackInput
 			if err := json.Unmarshal([]byte(without), &missing); !errors.Is(err, ErrInvalidFeedback) {
 				t.Fatalf("missing required %s accepted: %v", item.coordinate, err)
 			}
-			withZero := `{"anchor":{"type":"` + item.anchorType + `","` + item.selection + `":{"` + item.coordinate + `":0}}}`
+			withZeroFields := item.otherField
+			if withZeroFields != "" {
+				withZeroFields += ","
+			}
+			withZero := `{"anchor":{"type":"` + item.anchorType + `","` + item.selection + `":{` + withZeroFields + `"` + item.coordinate + `":0}}}`
 			var explicitZero CreateFeedbackInput
 			if err := json.Unmarshal([]byte(withZero), &explicitZero); err != nil {
 				t.Fatalf("explicit zero %s rejected: %v", item.coordinate, err)
 			}
 		})
 	}
+	t.Run("stored projection requires explicit file path", func(t *testing.T) {
+		withoutPath := `{"anchor":{"type":"stored_projection","stored_projection":{"start":0}}}`
+		var missing CreateFeedbackInput
+		if err := json.Unmarshal([]byte(withoutPath), &missing); !errors.Is(err, ErrInvalidFeedback) {
+			t.Fatalf("missing stored_projection.file_path accepted: %v", err)
+		}
+		withEmptyPath := `{"anchor":{"type":"stored_projection","stored_projection":{"file_path":"","start":0}}}`
+		var standalone CreateFeedbackInput
+		if err := json.Unmarshal([]byte(withEmptyPath), &standalone); err != nil {
+			t.Fatalf("explicit empty standalone file_path rejected: %v", err)
+		}
+	})
 	requireFeedbackView(t, r, revision, 1)
 }
 
@@ -404,6 +421,14 @@ func TestFeedbackStoredProjectionHonorsRetainedMetadataCaps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial stored projection = %v", err)
 	}
+	alternateSelection := input
+	alternateSelection.FeedbackWrite.OperationID = fmt.Sprintf("%032x", 79)
+	selection := *input.Anchor.StoredProjection
+	selection.Start, selection.End, selection.Quote = 9, 18, "selection"
+	alternateSelection.Anchor = FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &selection}
+	if _, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, alternateSelection); err != nil {
+		t.Fatalf("alternate stored projection selection with a fresh operation = %v", err)
+	}
 	index := revisionIndex{ArtifactID: ref.ArtifactID}
 	for next := 1; len(index.IDs) < 32_000; next++ {
 		id := fmt.Sprintf("%032x", next)
@@ -444,9 +469,9 @@ func TestFeedbackStoredProjectionHonorsRetainedMetadataCaps(t *testing.T) {
 		t.Fatalf("identical stored projection retry above adapter metadata cap = %+v, %v", replayed, err)
 	}
 	conflictingReplay := input
-	conflictingReplay.Body += " changed"
+	conflictingReplay.Anchor = alternateSelection.Anchor
 	if _, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, conflictingReplay); !errors.Is(err, ErrFeedbackConflict) {
-		t.Fatalf("conflicting stored projection retry above adapter metadata cap = %v, want operation conflict", err)
+		t.Fatalf("changed-selection stored projection retry above adapter metadata cap = %v, want operation conflict", err)
 	}
 	newOperation := input
 	newOperation.OperationID = fmt.Sprintf("%032x", 78)

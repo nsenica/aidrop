@@ -470,7 +470,6 @@ func (r *Repository) replayStoredProjectionOperationLocked(ref FeedbackArtifact,
 	}
 	intent.ArtifactID, intent.RevisionID = head.ArtifactID, input.RevisionID
 	intent.FeedbackAuthorInput, intent.Channel = author, channel
-	intent.Anchor = &thread.Context.Anchor
 	digest, err := intent.digest()
 	if err != nil {
 		return FeedbackResult{}, true, err

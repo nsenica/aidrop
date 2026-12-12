@@ -195,6 +195,69 @@ func TestPublicFeedbackRESTAcrossRetainedRevisions(t *testing.T) {
 		t.Fatalf("stored projection was not verified through the route: %+v", storedResult)
 	}
 
+	standaloneHTML := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "standalone", string(storage.FormatHTML), []byte("<p>Standalone selection</p>"))
+	standaloneProjection, err := repository.LoadHTMLProjection(t.Context(), storage.HTMLRevision{
+		Project: "demo", Artifact: "standalone", ArtifactID: standaloneHTML.ArtifactID, RevisionID: standaloneHTML.RevisionID,
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	standaloneCreate := storage.CreateFeedbackInput{
+		FeedbackWrite: storage.FeedbackWrite{ArtifactID: standaloneHTML.ArtifactID, RevisionID: standaloneHTML.RevisionID, OperationID: strings.Repeat("4", 32)},
+		Anchor: storage.FeedbackAnchor{Type: storage.FeedbackStoredProjection, StoredProjection: &storage.FeedbackStoredSelection{
+			FilePath: standaloneProjection.Path, FileSHA256: standaloneProjection.SHA256,
+			MappingVersion: standaloneProjection.Version, Units: standaloneProjection.Units,
+			Start: 0, End: 10, Quote: "Standalone",
+		}},
+		Body: "standalone stored projection selection",
+	}
+	standaloneBody, err := json.Marshal(standaloneCreate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(standaloneBody, []byte(`"file_path":""`)) {
+		t.Fatalf("standalone HTML request omitted the explicit empty file_path: %s", standaloneBody)
+	}
+	var missingFilePath map[string]any
+	if err := json.Unmarshal(standaloneBody, &missingFilePath); err != nil {
+		t.Fatal(err)
+	}
+	anchorFields, ok := missingFilePath["anchor"].(map[string]any)
+	if !ok {
+		t.Fatalf("standalone HTML anchor is missing from request: %s", standaloneBody)
+	}
+	projectionFields, ok := anchorFields["stored_projection"].(map[string]any)
+	if !ok {
+		t.Fatalf("standalone HTML stored projection is missing from request: %s", standaloneBody)
+	}
+	delete(projectionFields, "file_path")
+	missingPathBody, err := json.Marshal(missingFilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standalonePath := restBase + "standalone"
+	assertFeedbackError(t, feedbackJSONRequest(handler, http.MethodPost, standalonePath+"/feedback", missingPathBody, feedbackWriteHeaders()), http.StatusBadRequest, "invalid_feedback")
+	standaloneSummary := feedbackJSONRequest(handler, http.MethodGet, standalonePath+"/summary", nil, nil)
+	var emptySummary feedbackSummaryResponse
+	if standaloneSummary.Code != http.StatusOK {
+		t.Fatalf("omitted file_path changed standalone feedback state: status=%d, summary=%+v, body=%s", standaloneSummary.Code, emptySummary, standaloneSummary.Body)
+	}
+	if err := json.Unmarshal(standaloneSummary.Body.Bytes(), &emptySummary); err != nil {
+		t.Fatalf("decode standalone summary after omitted file_path: %v", err)
+	}
+	if emptySummary.ThreadCount != 0 || emptySummary.Version != 0 {
+		t.Fatalf("omitted file_path changed standalone feedback state: %+v", emptySummary)
+	}
+	createdStandalone := feedbackJSONRequest(handler, http.MethodPost, standalonePath+"/feedback", standaloneBody, feedbackWriteHeaders())
+	if createdStandalone.Code != http.StatusCreated {
+		t.Fatalf("POST standalone HTML feedback with explicit empty file_path = %d, %s", createdStandalone.Code, createdStandalone.Body)
+	}
+	standaloneResult := feedbackResultFrom(t, createdStandalone)
+	if standaloneResult.Context.VerificationStatus != storage.FeedbackVerifiedProjection || standaloneResult.SubmissionChannel != storage.FeedbackREST ||
+		standaloneResult.Context.Anchor.StoredProjection == nil || standaloneResult.Context.Anchor.StoredProjection.FilePath != "" {
+		t.Fatalf("standalone HTML projection result = %+v", standaloneResult)
+	}
+
 	webCreate := storage.CreateFeedbackInput{
 		FeedbackWrite: storage.FeedbackWrite{ArtifactID: zipRevision.ArtifactID, RevisionID: zipRevision.RevisionID, OperationID: strings.Repeat("3", 32)},
 		Anchor:        storage.FeedbackAnchor{Type: storage.FeedbackLiveHint, LiveHint: &storage.FeedbackLiveObservation{Quote: "Unique", Path: "index.html", DOMHint: "h1"}},
