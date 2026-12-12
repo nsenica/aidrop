@@ -107,16 +107,48 @@ func (r *Repository) LoadHTMLProjection(ctx context.Context, ref HTMLRevision, p
 // bounded artifact read lock. A concurrent artifact or feedback write can make
 // the nonblocking lock unavailable, reported as ErrHTMLBusy.
 func (r *Repository) ValidateHTMLSelection(ctx context.Context, ref HTMLRevision, selection htmlprojection.Selection) (htmlprojection.VerifiedSelection, error) {
-	if !validHTMLPath(selection.Path) || selection.ArtifactID != ref.ArtifactID || selection.RevisionID != ref.RevisionID ||
-		!validSHA256(selection.SHA256) || selection.Version != htmlprojection.Version || selection.Units != htmlprojection.Units ||
-		selection.Start < 0 || selection.End <= selection.Start || !htmlprojection.ValidQuote(selection.Quote) {
-		return htmlprojection.VerifiedSelection{}, htmlprojection.ErrSelection
-	}
 	work, err := r.openHTMLRevision(ctx, ref)
 	if err != nil {
 		return htmlprojection.VerifiedSelection{}, err
 	}
 	defer work.close()
+	return r.validateHTMLSelectionWork(work, selection)
+}
+
+// validateFeedbackHTMLSelectionLocked validates a stored selection while the
+// feedback writer already holds the artifact's exclusive lock. It reuses the
+// immutable revision record loaded by that transaction instead of attempting
+// to acquire a nested read lock.
+func (r *Repository) validateFeedbackHTMLSelectionLocked(ctx context.Context, ref HTMLRevision, record metadataRecord, selection htmlprojection.Selection) (htmlprojection.VerifiedSelection, error) {
+	if record.ArtifactID != ref.ArtifactID || record.RevisionID != ref.RevisionID ||
+		(record.Format != FormatHTML && record.Format != FormatZIP) {
+		return htmlprojection.VerifiedSelection{}, htmlprojection.ErrSelection
+	}
+	select {
+	case htmlWorkSlots <- struct{}{}:
+	default:
+		return htmlprojection.VerifiedSelection{}, ErrHTMLBusy
+	}
+	bounded, cancel := context.WithTimeout(ctx, htmlWorkTimeout)
+	work := &htmlRevisionWork{
+		ctx: bounded,
+		close: func() {
+			cancel()
+			<-htmlWorkSlots
+		},
+		record: record,
+		dir:    r.payloadDir(ref.Project, ref.Artifact, ref.RevisionID),
+	}
+	defer work.close()
+	return r.validateHTMLSelectionWork(work, selection)
+}
+
+func (r *Repository) validateHTMLSelectionWork(work *htmlRevisionWork, selection htmlprojection.Selection) (htmlprojection.VerifiedSelection, error) {
+	if !validHTMLPath(selection.Path) || selection.ArtifactID != work.record.ArtifactID || selection.RevisionID != work.record.RevisionID ||
+		!validSHA256(selection.SHA256) || selection.Version != htmlprojection.Version || selection.Units != htmlprojection.Units ||
+		selection.Start < 0 || selection.End <= selection.Start || !htmlprojection.ValidQuote(selection.Quote) {
+		return htmlprojection.VerifiedSelection{}, htmlprojection.ErrSelection
+	}
 	info, err := work.file(selection.Path)
 	if err != nil {
 		return htmlprojection.VerifiedSelection{}, err

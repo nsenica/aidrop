@@ -100,4 +100,5 @@ keep the management API protected.
 
 ## Documentation
 
-See the [API, MCP, deployment, limits, reverse proxy, and backup guide](docs/REFERENCE.md).
+See the [API, MCP, deployment, limits, reverse proxy, and backup guide](docs/REFERENCE.md)
+and the [public feedback API guide](docs/FEEDBACK_API.md).

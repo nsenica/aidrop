@@ -1,0 +1,177 @@
+# Public feedback API
+
+AI Drop exposes anonymous feedback for public artifacts and their retained
+revisions. The REST API reads counts, threads, comments and events;
+public clients can create threads and replies. The viewer adapter uses the same
+storage and validation. The exact request and query schemas are served at
+`GET /api/v1/review/projects/{project}/artifacts/{artifact}/schema`.
+
+Public access is intentional. Anyone who can view an artifact can read its
+feedback and submit comments. Names, participant IDs and declared kinds are not
+verified identities and can be impersonated. Anonymous writes permit spam and
+unbounded disk growth over time. CORS and Origin checks protect browser
+cross-origin use; they do not authenticate direct clients or stop abuse.
+
+## Routes
+
+Let `R` be `/api/v1/review/projects/{project}/artifacts/{artifact}`, `W` be
+`/_aidrop/review/projects/{project}/artifacts/{artifact}`, and `B` be
+`/api/v1/projects/{project}/artifacts/{artifact}`.
+
+| Method and path | Access | Result |
+| --- | --- | --- |
+| `GET R/schema` | Public | Discover request, anchor, query, cursor, limits, CORS and error schemas. |
+| `GET R/summary` | Public | Artifact-wide counts; optional `revision_id` filters to one retained revision. |
+| `GET R/threads` | Public | Ascending thread list; optional `revision_id`, `limit` and `cursor`. |
+| `GET R/threads/{thread}` | Public | One thread and its declared creator attribution; optional `revision_id` must match. |
+| `GET R/threads/{thread}/comments` | Public | Ascending surviving comment bodies and attribution; optional pagination. |
+| `GET R/threads/{thread}/events` | Public | Compact attributed events, including body-free deletion tombstones; optional pagination. |
+| `POST R/feedback` | Public | Create a thread and its first comment; returns `201`. The route records channel `rest`. |
+| `POST R/threads/{thread}/comments` | Public | Reply to the path-selected thread; returns `201`. The route records channel `rest`. |
+| `POST W/feedback` | Public | Same create contract as REST; records channel `web`. |
+| `POST W/threads/{thread}/comments` | Public | Same reply contract as REST; records channel `web`. |
+| `PATCH B/feedback/threads/{thread}` | Bearer required | Resolve or reopen a thread with an expected thread version. |
+| `POST B/feedback/threads/{thread}/comments/{comment}/delete` | Bearer required | Destructively delete a comment body while keeping a body-free event tombstone. |
+
+Resolve/reopen and comment deletion use the existing management bearer.
+Publication, update, artifact deletion and every `/mcp` operation continue to
+require that bearer.
+There are no reviewer roles, grants, invitation secrets or account system.
+
+## Writes and anchors
+
+Create requests require `artifact_id`, retained `revision_id`, random
+`operation_id`, `anchor` and plain-text `body`. Replies require the same IDs and
+`body`; the thread comes from the path, so a body-supplied `thread_id` is
+rejected. Artifact, revision, thread, comment and operation IDs use exactly 32
+lowercase hexadecimal characters; clients should generate operation IDs from
+16 random bytes. Resolve/reopen requests require `artifact_id`, `revision_id`,
+`operation_id`, `action` (`resolve` or `reopen`) and a positive uint64
+`expected_version`. Comment deletion requires `artifact_id`, `revision_id`,
+`operation_id` and `expected_version`; the route selects the thread, comment
+and deletion action.
+Optional attribution fields are `author_id`, `author_name` and `author_kind`
+(`human`, `agent` or `unknown`). IDs are at most 128 ASCII characters from
+letters, digits, `.`, `_`, `:` and `-`; names are at most 128 Unicode scalars
+and 512 UTF-8 bytes. Missing values become an opaque generated participant
+ID, `Anonymous` and `unknown`. The service records `identity_status: declared`.
+
+The service derives `submission_channel` from the matched route (`rest`,
+`web`, or `management_mcp`). A `web` value identifies the route only; it does
+not prove that a browser or human submitted the request. Client-supplied
+verification or channel fields are rejected. Comments and names remain plain
+text in JSON; clients must render them as escaped text, never executable HTML.
+
+The create anchor is one of these strict typed objects:
+
+- `revision_only`: identifies the artifact revision without a text range.
+- `live_hint`: carries a quote and optional path or DOM hint. It remains
+  unverified and does not prove which nested page or DOM state was active.
+- `stored_projection`: identifies a retained HTML/ZIP file by digest, mapping
+  version, units, range and quote. The service validates supported selections
+  against the immutable retained file through the AID-26.15 adapter. The
+  current mapping is `html-prose-v1` in `utf16-code-units`; ranges are
+  half-open. Use an empty `file_path` for standalone HTML and the exact
+  retained path for a ZIP entry. The validator verifies stored bytes, not the
+  live page.
+- `markdown_source`: carries source version, artifact/revision/source digest,
+  byte range and quote; the service checks the selection against the retained
+  Markdown source.
+- `markdown_rendered`: carries rendered mapping version, origin, block,
+  UTF-16 range and quote; the service checks it against the retained Markdown
+  projection.
+
+The server returns anchor selection metadata and verification status, but omits
+full artifact source and generated contribution spans. Quotes and paths supplied
+as selection metadata may themselves contain source text.
+
+Writes use one `application/json` Content-Type, optionally with UTF-8 charset,
+and absent or `identity` Content-Encoding. The raw body limit is 8,192 bytes,
+the comment limit is 4,096 UTF-8 bytes, and the raw `anchor` JSON value is at
+most 2,048 bytes. Unknown, nested-unknown, duplicate, null, malformed Unicode,
+trailing JSON and client-forged fields are rejected. Oversized selections are
+rejected; the service does not silently change a selection. Every write has an
+idempotency `operation_id`; retry an uncertain write with the same ID and
+identical intent.
+
+## Queries, pagination and responses
+
+`revision_id` is exactly 32 lowercase hexadecimal characters and must be
+retained. Summary and thread-list omission means artifact-wide. Detail,
+comments and events are scoped to the thread's own revision; an optional
+`revision_id` must match it. Only thread, comment and event lists accept
+`limit` and `cursor`. `limit` is canonical decimal 1–100, default 50. The
+unpadded base64url cursor is opaque and at most 256 characters. Unknown,
+duplicate, blank and malformed parameters are rejected; the raw query is at
+most 1,024 bytes.
+
+Pages follow ascending create/comment/event sequence, keep whole items, and
+are capped at 65,536 serialized JSON bytes. A response includes `next_cursor`
+when another item remains. The cursor binds the view, artifact identity,
+revision filter, thread, effective limit, snapshot version and last delivered
+sequence. If feedback changes or the artifact is deleted and recreated, the
+cursor returns `409 stale_cursor`; restart at the first page.
+
+Feedback responses use `Cache-Control: no-store`. Reads include a strong,
+representation-specific `ETag` and decimal
+`X-AI-Drop-Feedback-Version`; write responses include the decimal version.
+Events never include comment bodies. Deleted comments disappear from the
+comments list, while the event stream retains a body-free deletion tombstone.
+All surviving comments expose author ID, display name, declared kind/status and
+submission channel.
+
+Errors use a JSON object with `code` and `message` fields.
+
+## Origin policy, limits and errors
+
+Requests without `Origin` are allowed for direct JSON agents. Browser Origins
+must match the configured exact allowlist or the actual same-origin loopback
+policy. Null, duplicate, malformed and foreign Origins are rejected. Preflights
+allow only the methods and headers published for each exact route. The service
+does not enable credentialed wildcard CORS. Management moderation preflights
+allow the bearer `Authorization` header and still require the bearer on the
+actual request.
+
+Feedback work is process-wide: at most four active operations and eight queued
+operations, with up to two seconds of queue wait and a five-second response
+budget. Full or expired admission returns `429 feedback_overloaded` with
+`Retry-After: 2`. A response timeout before storage begins is determinate; a
+write that started but outlived its response budget returns
+`503 feedback_outcome_uncertain` and its operation ID. Retrying the identical
+intent reconciles that result. There is no source-IP limiter because this
+service has no trusted-proxy policy. Bounded request sizes and concurrency do
+not cap accumulated feedback or disk use.
+
+| Status and code | Meaning |
+| --- | --- |
+| `400 invalid_feedback`, `invalid_feedback_path`, `invalid_slug` | Request fields, typed anchor or path are invalid. |
+| `400 invalid_query`, `invalid_cursor` | Query is unsupported/malformed or cursor scope is wrong. |
+| `400 invalid_body` | Request body could not be read before the response deadline. |
+| `401 unauthorized` | Management moderation needs the existing bearer. |
+| `403 invalid_origin`, `invalid_preflight` | Origin or requested CORS method/header is not allowed. |
+| `404 feedback_unavailable` | Artifact, retained revision, thread or comment is unavailable. |
+| `409 idempotency_conflict`, `stale_version`, `state_conflict`, `stale_cursor` | Retry intent, expected thread version, state or snapshot cursor conflicts. |
+| `405 method_not_allowed` | HTTP method is not supported on the selected route. |
+| `413 payload_too_large`, `anchor_too_large` | Raw JSON or raw anchor value exceeds its byte limit. |
+| `415 unsupported_media_type`, `unsupported_content_encoding` | Write does not use the published JSON transport. |
+| `422 stored_projection_unavailable` | Trusted projection validation is unavailable; this build has the AID-26.15 adapter. |
+| `429 feedback_overloaded` | Process-wide capacity is full; wait `Retry-After`. |
+| `500 internal_error` | Unexpected feedback operation failure. |
+| `503 feedback_timeout`, `feedback_outcome_uncertain` | Response budget expired; preserve the operation ID and retry only as described above. |
+| `503 feedback_storage_unavailable`, `feedback_validation_busy`, `feedback_validation_unavailable` | Storage or retained-source validation cannot currently complete. |
+
+## Operations and monitoring
+
+Public feedback is stored with retained artifact state. Snapshot reads and
+updates grow with retained feedback; bounded request work does not make total
+decode, rewrite, memory or disk cost constant. Monitor whether the service is
+Internet-exposed, feedback volume and disk headroom, backup capacity and restore
+health, plus rates of `429`/`503`, validation failures and uncertain writes.
+Investigate persistent overload or validation failures and preserve the
+operation ID when reconciling uncertain writes. Use the existing management
+moderation or explicit artifact deletion to address abuse or remove data. There
+is no automatic pruning, cumulative retention quota or hidden source-IP policy.
+
+The `/mcp` boundary remains privileged: every MCP operation requires the
+management bearer. Public feedback reads and writes do not grant any authority
+to publish, update, delete or moderate.

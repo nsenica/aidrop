@@ -346,6 +346,15 @@ server-rendered and read-only, with no frontend framework or remote assets.
 HTML and ZIP previews also include Home and project navigation around the
 sandboxed content. Catalog values are escaped before rendering.
 
+## Public feedback API
+
+The public feedback API supports anonymous feedback reads, creation and replies
+for current or retained artifact revisions. See the [feedback API guide](FEEDBACK_API.md)
+for routes, schemas, limits, attribution, CORS, error handling and monitoring.
+Feedback is public, comments are untrusted plain text, and anonymous writes can
+cause spam, impersonation and disk growth. Publication, update, deletion,
+moderation and all `/mcp` operations remain bearer-authenticated.
+
 ## MCP API
 
 AI Drop exposes an authenticated Streamable HTTP MCP endpoint at `/mcp`. Use
@@ -353,11 +362,13 @@ the same `Authorization: Bearer $AIDROP_BEARER_TOKEN` header as the REST API.
 Requests with an `Origin` header must either use a same-origin loopback address
 or match an exact Origin in `AIDROP_ALLOWED_ORIGINS`. Native clients may omit
 `Origin`. The same allowlist controls browser access to MCP and the REST
-management API. REST preflights allow `GET`, `POST`, `PUT`, and `DELETE` with
-`Authorization`, `Content-Type` and `If-Match`. REST exposes the `ETag`
-response header to allowed Origins. MCP preflights allow Streamable HTTP `GET`
-and `POST` with the protocol version header. Actual REST requests still require
-the bearer token; CORS does not provide authentication.
+management API; public feedback routes use their route-specific policy in the
+[feedback API guide](FEEDBACK_API.md). Management REST preflights allow `GET`,
+`POST`, `PUT`, and `DELETE` with `Authorization`, `Content-Type` and `If-Match`.
+Management REST exposes the `ETag` response header to allowed Origins. MCP
+preflights allow Streamable HTTP `GET` and `POST` with the protocol version
+header. Management REST requests still require the bearer token; CORS does not
+provide authentication.
 
 For browser clients using the public site `https://aidrop.example` through a
 TLS-terminating reverse proxy, set the browser's public Origin before starting

@@ -1,10 +1,13 @@
 package storage
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 
+	"aidrop/internal/htmlprojection"
 	"aidrop/internal/mdview"
 )
 
@@ -82,7 +85,8 @@ func (a FeedbackAnchor) validate() error {
 			return nil
 		}
 	case FeedbackStoredProjection:
-		if selection := a.StoredProjection; selection != nil && validSHA256(selection.FileSHA256) &&
+		if selection := a.StoredProjection; selection != nil && validHTMLPath(selection.FilePath) &&
+			validSHA256(selection.FileSHA256) && selection.MappingVersion == htmlprojection.Version && selection.Units == htmlprojection.Units &&
 			selection.Start >= 0 && selection.End > selection.Start && selection.MappingVersion != "" &&
 			selection.Units != "" && selection.Quote != "" &&
 			validAnchorText(selection.FilePath, selection.MappingVersion, selection.Units, selection.Quote) {
@@ -120,18 +124,52 @@ func validAnchorText(values ...string) bool {
 }
 
 func (r *Repository) validateFeedbackAnchor(ref FeedbackArtifact, record metadataRecord, anchor FeedbackAnchor) (FeedbackContext, error) {
-	context := FeedbackContext{Anchor: anchor, VerificationStatus: FeedbackUnverified}
+	feedbackContext := FeedbackContext{Anchor: anchor, VerificationStatus: FeedbackUnverified}
 	switch anchor.Type {
 	case FeedbackRevisionOnly:
-		return context, nil
+		return feedbackContext, nil
 	case FeedbackLiveHint, FeedbackStoredProjection:
 		if record.Format != FormatHTML && record.Format != FormatZIP {
 			return FeedbackContext{}, fmt.Errorf("%w: HTML context requires an HTML or ZIP revision", ErrInvalidFeedback)
 		}
 		if anchor.Type == FeedbackStoredProjection {
-			return FeedbackContext{}, ErrStoredProjectionUnavailable
+			selection := anchor.StoredProjection
+			if selection == nil {
+				return FeedbackContext{}, fmt.Errorf("%w: stored projection selection is required", ErrInvalidFeedback)
+			}
+			verified, err := r.validateFeedbackHTMLSelectionLocked(context.Background(), HTMLRevision{
+				Project: ref.Project, Artifact: ref.Artifact, ArtifactID: ref.ArtifactID, RevisionID: record.RevisionID,
+			}, record, htmlprojection.Selection{
+				File: htmlprojection.File{
+					ArtifactID: ref.ArtifactID, RevisionID: record.RevisionID,
+					Path: selection.FilePath, SHA256: selection.FileSHA256,
+				},
+				Version: selection.MappingVersion, Units: selection.Units,
+				Start: selection.Start, End: selection.End, Quote: selection.Quote,
+			})
+			if err != nil {
+				switch {
+				case errors.Is(err, htmlprojection.ErrSelection), errors.Is(err, htmlprojection.ErrUnsupported),
+					errors.Is(err, htmlprojection.ErrLimit), errors.Is(err, htmlprojection.ErrMalformed),
+					errors.Is(err, htmlprojection.ErrEncoding),
+					errors.Is(err, ErrNotFound):
+					return FeedbackContext{}, fmt.Errorf("%w: stored projection selection is invalid", ErrInvalidFeedback)
+				case errors.Is(err, htmlprojection.ErrDigest):
+					return FeedbackContext{}, fmt.Errorf("%w: retained HTML content does not match its manifest", ErrHTMLUnavailable)
+				case errors.Is(err, context.DeadlineExceeded):
+					return FeedbackContext{}, ErrHTMLBusy
+				default:
+					return FeedbackContext{}, err
+				}
+			}
+			feedbackContext.VerificationStatus = FeedbackVerifiedProjection
+			feedbackContext.Contributions = make([]mdview.ByteRange, len(verified.Contributions))
+			for i, span := range verified.Contributions {
+				feedbackContext.Contributions[i] = mdview.ByteRange{StartByte: span.Start, EndByte: span.End}
+			}
+			return feedbackContext, nil
 		}
-		return context, nil
+		return feedbackContext, nil
 	}
 
 	if record.Format != FormatMarkdown {
@@ -146,8 +184,8 @@ func (r *Repository) validateFeedbackAnchor(ref FeedbackArtifact, record metadat
 		if _, err := mdview.ValidateSource(revision, source, *anchor.MarkdownSource); err != nil {
 			return FeedbackContext{}, fmt.Errorf("%w: Markdown source: %w", ErrInvalidFeedback, err)
 		}
-		context.VerificationStatus = FeedbackVerifiedSource
-		return context, nil
+		feedbackContext.VerificationStatus = FeedbackVerifiedSource
+		return feedbackContext, nil
 	}
 	projection, err := mdview.BuildProjection(revision, source)
 	if err != nil {
@@ -157,9 +195,9 @@ func (r *Repository) validateFeedbackAnchor(ref FeedbackArtifact, record metadat
 	if err != nil {
 		return FeedbackContext{}, fmt.Errorf("%w: Markdown rendered range: %w", ErrInvalidFeedback, err)
 	}
-	context.VerificationStatus = FeedbackVerifiedProjection
-	context.Contributions = verified.Contributions
-	return context, nil
+	feedbackContext.VerificationStatus = FeedbackVerifiedProjection
+	feedbackContext.Contributions = verified.Contributions
+	return feedbackContext, nil
 }
 
 func (c FeedbackContext) valid(artifactID, revisionID string) bool {
@@ -170,6 +208,18 @@ func (c FeedbackContext) valid(artifactID, revisionID string) bool {
 	switch c.Anchor.Type {
 	case FeedbackRevisionOnly, FeedbackLiveHint:
 		return c.VerificationStatus == FeedbackUnverified && len(c.Contributions) == 0
+	case FeedbackStoredProjection:
+		if c.VerificationStatus != FeedbackVerifiedProjection || len(c.Contributions) == 0 {
+			return false
+		}
+		end := 0
+		for _, span := range c.Contributions {
+			if span.StartByte < end || span.EndByte <= span.StartByte {
+				return false
+			}
+			end = span.EndByte
+		}
+		return true
 	case FeedbackMarkdownSource:
 		return c.VerificationStatus == FeedbackVerifiedSource && len(c.Contributions) == 0 &&
 			c.Anchor.MarkdownSource.Origin.RevisionRef == revision

@@ -115,7 +115,7 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 	}
 	unbound := !headless && head.IndexSHA256 == ""
 	retained := make(map[string]int, len(index.IDs))
-	anchorRevisions := make(map[string]Metadata, len(index.IDs))
+	anchorRevisions := make(map[string]Revision, len(index.IDs))
 	for position, id := range index.IDs {
 		record, err := r.readRevisionManifest(project, artifact, head, id)
 		if err == nil {
@@ -125,7 +125,7 @@ func (r *Repository) planRevisionRecovery(project, artifact string) (revisionRec
 			return recovery, fmt.Errorf("validate revision %s: %w", id, err)
 		}
 		retained[id] = position
-		anchorRevisions[id] = record.Metadata
+		anchorRevisions[id] = *record.revision
 	}
 
 	staged := make(map[string]bool)

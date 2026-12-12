@@ -74,6 +74,7 @@ func NewHandler(cfg config.Config, repository *storage.Repository) http.Handler 
 	mux.HandleFunc("/p/{project}/", s.publicProject)
 	mux.HandleFunc("/p/{project}/{artifact}/", s.publicArtifact)
 	mux.HandleFunc("/", s.home)
+	s.registerFeedbackRoutes(mux)
 	return mux
 }
 

@@ -50,6 +50,28 @@ type ReplyFeedbackInput struct {
 	Body     string `json:"body"`
 }
 
+// PublicReplyFeedbackInput is the public REST/W wire shape. The handler adds
+// the thread selected by the route after strict decoding.
+type PublicReplyFeedbackInput struct {
+	FeedbackWrite
+	Body string `json:"body"`
+}
+
+// PublicThreadModerationInput contains only client-controlled thread state
+// moderation fields. The route selects the thread.
+type PublicThreadModerationInput struct {
+	FeedbackWrite
+	Action          FeedbackAction `json:"action"`
+	ExpectedVersion uint64         `json:"expected_version"`
+}
+
+// PublicCommentDeletionInput contains only client-controlled deletion fields.
+// The route selects the thread, comment and deletion action.
+type PublicCommentDeletionInput struct {
+	FeedbackWrite
+	ExpectedVersion uint64 `json:"expected_version"`
+}
+
 type ModerateFeedbackInput struct {
 	FeedbackWrite
 	ThreadID        string         `json:"thread_id"`

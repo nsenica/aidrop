@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"testing"
 
+	"aidrop/internal/htmlprojection"
 	"aidrop/internal/mdview"
 )
 
@@ -270,7 +271,7 @@ func TestFeedbackMarkdownAnchorValidation(t *testing.T) {
 	}
 }
 
-func TestFeedbackHTMLHintsStayUnverified(t *testing.T) {
+func TestFeedbackHTMLHintsAndStoredProjection(t *testing.T) {
 	dir := t.TempDir()
 	r := openTestV2(t, dir)
 	standalone := publishTestRevision(t, r, NewArtifact{Project: "alpha", Artifact: "html", Format: FormatHTML, Source: []byte("<p>unique</p>")}, false)
@@ -294,26 +295,70 @@ func TestFeedbackHTMLHintsStayUnverified(t *testing.T) {
 			}
 		}
 	}
-	for _, digest := range []string{r1.Files["index.html"].SHA256, strings.Repeat("d", 64)} {
-		projected := feedbackCreate(r1, 10)
-		projected.Anchor = FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &FeedbackStoredSelection{
-			FilePath: "index.html", FileSHA256: digest, MappingVersion: "example-v1", Units: "utf16", Start: 0, End: 6, Quote: "unique",
-		}}
-		if _, err := r.WebFeedback().Create(r1.Project, r1.Artifact, projected); !errors.Is(err, ErrStoredProjectionUnavailable) {
-			t.Fatalf("unavailable stored projection = %v", err)
-		}
+	ref := HTMLRevision{Project: r1.Project, Artifact: r1.Artifact, ArtifactID: r1.ArtifactID, RevisionID: r1.RevisionID}
+	projection, err := r.LoadHTMLProjection(t.Context(), ref, "index.html")
+	if err != nil {
+		t.Fatal(err)
 	}
-	got, err := r.RESTFeedback().Create(r2.Project, r2.Artifact, feedbackCreate(r2, 10))
+	projected := feedbackCreate(r1, 10)
+	projected.Anchor = FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &FeedbackStoredSelection{
+		FilePath: projection.Path, FileSHA256: projection.SHA256,
+		MappingVersion: projection.Version, Units: projection.Units,
+		Start: 0, End: 6, Quote: "unique",
+	}}
+	stored, err := r.WebFeedback().Create(r1.Project, r1.Artifact, projected)
+	if err != nil || stored.Context.VerificationStatus != FeedbackVerifiedProjection || len(stored.Context.Contributions) == 0 {
+		t.Fatalf("verified stored projection = %+v, %v", stored, err)
+	}
+	invalid := feedbackCreate(r1, 11)
+	invalid.Anchor = FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &FeedbackStoredSelection{
+		FilePath: projection.Path, FileSHA256: strings.Repeat("d", 64),
+		MappingVersion: htmlprojection.Version, Units: htmlprojection.Units,
+		Start: 0, End: 6, Quote: "unique",
+	}}
+	if _, err := r.WebFeedback().Create(r1.Project, r1.Artifact, invalid); !errors.Is(err, ErrInvalidFeedback) {
+		t.Fatalf("wrong stored projection digest = %v", err)
+	}
+	got, err := r.RESTFeedback().Create(r2.Project, r2.Artifact, feedbackCreate(r2, 12))
 	if err != nil || got.Context.Anchor.Type != FeedbackRevisionOnly || got.Context.VerificationStatus != FeedbackUnverified {
 		t.Fatalf("revision-only ZIP result = %+v, %v", got, err)
 	}
 	closeTestV2(t, r)
 	r = openTestV2(t, dir)
-	view := requireFeedbackView(t, r, r1, 4)
+	view := requireFeedbackView(t, r, r1, 5)
 	historical, found := view.Event(1)
 	if !found || historical.RevisionID != r1.RevisionID || historical.Context.Anchor.LiveHint.Quote != "unique" {
 		t.Fatalf("historical ZIP event = %+v", historical)
 	}
+}
+
+func TestFeedbackStoredProjectionReportsRetainedDigestMismatchAsUnavailable(t *testing.T) {
+	r := openTestV2(t, t.TempDir())
+	revision := publishTestRevision(t, r, NewArtifact{Project: "alpha", Artifact: "html", Format: FormatHTML, Source: []byte("<p>unique</p>")}, false)
+	ref := HTMLRevision{Project: revision.Project, Artifact: revision.Artifact, ArtifactID: revision.ArtifactID, RevisionID: revision.RevisionID}
+	projection, err := r.LoadHTMLProjection(t.Context(), ref, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourcePath := filepath.Join(r.payloadDir(revision.Project, revision.Artifact, revision.RevisionID), "source")
+	source, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source[3] = 'x'
+	if err := os.WriteFile(sourcePath, source, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := feedbackCreate(revision, 1)
+	input.Anchor = FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &FeedbackStoredSelection{
+		FilePath: projection.Path, FileSHA256: projection.SHA256,
+		MappingVersion: projection.Version, Units: projection.Units,
+		Start: 0, End: 6, Quote: "unique",
+	}}
+	if _, err := r.WebFeedback().Create(revision.Project, revision.Artifact, input); !errors.Is(err, ErrHTMLUnavailable) || errors.Is(err, ErrInvalidFeedback) {
+		t.Fatalf("retained digest mismatch error = %v", err)
+	}
+	closeTestV2(t, r)
 }
 
 func TestFeedbackConcurrentReplyStateAndModeration(t *testing.T) {

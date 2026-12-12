@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"aidrop/internal/htmlprojection"
 )
 
 const (
@@ -54,8 +56,9 @@ type feedbackSnapshot struct {
 	Events     []storedFeedbackEvent        `json:"events"`
 	Operations map[string]feedbackOperation `json:"operations"`
 
-	comments        map[string]uint64
-	eventOperations []string
+	comments          map[string]uint64
+	eventOperations   []string
+	retainedRevisions map[string]struct{}
 }
 
 func emptyFeedback(artifactID string) *feedbackSnapshot {
@@ -68,7 +71,9 @@ func emptyFeedback(artifactID string) *feedbackSnapshot {
 func readFeedbackSnapshot(dir, artifactID string, revisions []string) (*feedbackSnapshot, error) {
 	data, err := readRegularRevisionFile(filepath.Join(dir, feedbackName))
 	if errors.Is(err, fs.ErrNotExist) {
-		return emptyFeedback(artifactID), nil
+		snapshot := emptyFeedback(artifactID)
+		snapshot.setRetainedRevisions(revisions)
+		return snapshot, nil
 	}
 	if err != nil {
 		return nil, err
@@ -103,6 +108,10 @@ func (s *feedbackSnapshot) validate(artifactID string, revisions []string) error
 	retained := make(map[string]bool, len(revisions))
 	for _, id := range revisions {
 		retained[id] = true
+	}
+	s.retainedRevisions = make(map[string]struct{}, len(retained))
+	for id := range retained {
+		s.retainedRevisions[id] = struct{}{}
 	}
 	for id, thread := range s.Threads {
 		if !ValidRevisionID(id) || id != thread.ID || !retained[thread.RevisionID] ||
@@ -223,6 +232,13 @@ func (r *Repository) commitFeedback(dir, operationID string, snapshot *feedbackS
 	return r.confirmFeedback(dir, operationID)
 }
 
+func (s *feedbackSnapshot) setRetainedRevisions(revisions []string) {
+	s.retainedRevisions = make(map[string]struct{}, len(revisions))
+	for _, id := range revisions {
+		s.retainedRevisions[id] = struct{}{}
+	}
+}
+
 func (r *Repository) confirmFeedback(dir, operationID string) error {
 	if err := r.syncRevisionDirectory(dir, failFeedbackSync); err != nil {
 		return &UncertainFeedbackError{operationID, fmt.Errorf("sync feedback snapshot: %w", err)}
@@ -256,6 +272,13 @@ func (r *Repository) ReadFeedback(ref FeedbackArtifact) (*FeedbackView, error) {
 }
 
 func (v *FeedbackView) Version() uint64 { return v.snapshot.Version }
+
+// HasRevision reports immutable revision membership from the same locked
+// snapshot used for this feedback view.
+func (v *FeedbackView) HasRevision(id string) bool {
+	_, ok := v.snapshot.retainedRevisions[id]
+	return ok
+}
 
 func (v *FeedbackView) Thread(id string) (FeedbackThread, bool) {
 	thread, found := v.snapshot.Threads[id]
@@ -291,7 +314,7 @@ func (s *feedbackSnapshot) result(sequence uint64) FeedbackResult {
 // Recovery has already verified the retained payloads and manifests. Check
 // the feedback attachment against those manifests without retaining any
 // decoded snapshot in the catalog cleanup plan.
-func validateRecoveredFeedback(dir, artifactID string, revisions []string, retained map[string]Metadata) error {
+func validateRecoveredFeedback(dir, artifactID string, revisions []string, retained map[string]Revision) error {
 	snapshot, err := readFeedbackSnapshot(dir, artifactID, revisions)
 	if err != nil {
 		return err
@@ -315,6 +338,33 @@ func validateRecoveredFeedback(dir, artifactID string, revisions []string, retai
 			if revision.Format != FormatMarkdown || s.Origin.SourceSHA256 != revision.SourceSHA256 ||
 				int64(spans[len(spans)-1].EndByte) > revision.Size {
 				return corruptFeedback("rendered range disagrees with its retained revision")
+			}
+		case FeedbackStoredProjection:
+			selection := anchor.StoredProjection
+			var digest string
+			var size int64
+			switch revision.Format {
+			case FormatHTML:
+				if selection.FilePath != "" {
+					return corruptFeedback("stored projection path disagrees with its HTML revision")
+				}
+				digest, size = revision.SourceSHA256, revision.Size
+			case FormatZIP:
+				file, ok := revision.Files[selection.FilePath]
+				if !ok {
+					return corruptFeedback("stored projection path is absent from its ZIP revision")
+				}
+				digest, size = file.SHA256, file.Size
+			default:
+				return corruptFeedback("stored projection is attached to an unsupported revision")
+			}
+			if selection.FileSHA256 != digest || selection.MappingVersion != htmlprojection.Version || selection.Units != htmlprojection.Units {
+				return corruptFeedback("stored projection identity disagrees with its retained file")
+			}
+			for _, span := range thread.Context.Contributions {
+				if int64(span.EndByte) > size {
+					return corruptFeedback("stored projection range exceeds its retained file")
+				}
 			}
 		}
 	}

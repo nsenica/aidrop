@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -93,6 +94,36 @@ func (input *ReplyFeedbackInput) UnmarshalJSON(body []byte) error {
 	return nil
 }
 
+func (input *PublicReplyFeedbackInput) UnmarshalJSON(body []byte) error {
+	type wire PublicReplyFeedbackInput
+	var decoded wire
+	if err := decodeFeedbackInput(body, &decoded); err != nil {
+		return err
+	}
+	*input = PublicReplyFeedbackInput(decoded)
+	return nil
+}
+
+func (input *PublicThreadModerationInput) UnmarshalJSON(body []byte) error {
+	type wire PublicThreadModerationInput
+	var decoded wire
+	if err := decodeFeedbackInput(body, &decoded); err != nil {
+		return err
+	}
+	*input = PublicThreadModerationInput(decoded)
+	return nil
+}
+
+func (input *PublicCommentDeletionInput) UnmarshalJSON(body []byte) error {
+	type wire PublicCommentDeletionInput
+	var decoded wire
+	if err := decodeFeedbackInput(body, &decoded); err != nil {
+		return err
+	}
+	*input = PublicCommentDeletionInput(decoded)
+	return nil
+}
+
 func (input *ModerateFeedbackInput) UnmarshalJSON(body []byte) error {
 	type wire ModerateFeedbackInput
 	var decoded wire
@@ -115,7 +146,14 @@ func decodeFeedbackInput(body []byte, input any) error {
 
 	// encoding/json accepts case-insensitive field names, duplicate keys and
 	// null in string fields. Require exact, unambiguous fields for retry intent.
-	return checkFeedbackFields(json.NewDecoder(bytes.NewReader(body)))
+	decoder = json.NewDecoder(bytes.NewReader(body))
+	if err := checkFeedbackFields(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return fmt.Errorf("%w: expected one JSON object", ErrInvalidFeedback)
+	}
+	return nil
 }
 
 func checkFeedbackFields(decoder *json.Decoder) error {

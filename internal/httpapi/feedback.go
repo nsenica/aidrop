@@ -1,0 +1,1730 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"aidrop/internal/config"
+	"aidrop/internal/htmlprojection"
+	"aidrop/internal/mdview"
+	"aidrop/internal/storage"
+)
+
+const (
+	feedbackRawBodyLimit = 8 << 10
+	feedbackAnchorLimit  = 2 << 10
+	feedbackQueryLimit   = 1 << 10
+	feedbackCursorLimit  = 256
+	feedbackPageLimit    = 64 << 10
+	feedbackPageDefault  = 50
+	feedbackPageMax      = 100
+	feedbackActiveLimit  = 4
+	feedbackQueueLimit   = 8
+	feedbackQueueWait    = 2 * time.Second
+	feedbackRetryAfter   = "2"
+)
+
+var feedbackBudget = 5 * time.Second
+
+const (
+	feedbackRESTBase       = "/api/v1/review/projects/{project}/artifacts/{artifact}"
+	feedbackViewerBase     = "/_aidrop/review/projects/{project}/artifacts/{artifact}"
+	feedbackManagementBase = "/api/v1/projects/{project}/artifacts/{artifact}/feedback/threads/{thread}"
+)
+
+var processFeedbackGate = newFeedbackGate()
+
+type feedbackGate struct {
+	slots   chan struct{}
+	mu      sync.Mutex
+	waiting int
+}
+
+func newFeedbackGate() *feedbackGate {
+	return &feedbackGate{slots: make(chan struct{}, feedbackActiveLimit)}
+}
+
+func (g *feedbackGate) acquire(deadline time.Time) (func(), bool) {
+	if time.Until(deadline) <= 0 {
+		return nil, false
+	}
+	select {
+	case g.slots <- struct{}{}:
+		return func() { <-g.slots }, true
+	default:
+	}
+
+	g.mu.Lock()
+	if g.waiting >= feedbackQueueLimit {
+		g.mu.Unlock()
+		return nil, false
+	}
+	g.waiting++
+	g.mu.Unlock()
+
+	wait := min(feedbackQueueWait, time.Until(deadline))
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case g.slots <- struct{}{}:
+		g.mu.Lock()
+		g.waiting--
+		g.mu.Unlock()
+		return func() { <-g.slots }, true
+	case <-timer.C:
+		g.mu.Lock()
+		g.waiting--
+		g.mu.Unlock()
+		return nil, false
+	}
+}
+
+type feedbackLease struct {
+	mu       sync.Mutex
+	refs     int
+	released bool
+	release  func()
+}
+
+func newFeedbackLease(release func()) *feedbackLease {
+	return &feedbackLease{refs: 1, release: release}
+}
+
+func (l *feedbackLease) retain() {
+	l.mu.Lock()
+	l.refs++
+	l.mu.Unlock()
+}
+
+func (l *feedbackLease) done() {
+	l.mu.Lock()
+	l.refs--
+	release := l.refs == 0 && !l.released
+	if release {
+		l.released = true
+	}
+	l.mu.Unlock()
+	if release {
+		l.release()
+	}
+}
+
+type feedbackRequestKey struct{}
+
+type feedbackRequestState struct {
+	deadline time.Time
+	lease    *feedbackLease
+}
+
+func feedbackState(r *http.Request) (feedbackRequestState, bool) {
+	state, ok := r.Context().Value(feedbackRequestKey{}).(feedbackRequestState)
+	return state, ok
+}
+
+func (s *server) registerFeedbackRoutes(mux *http.ServeMux) {
+	register := func(path, methods, headers string, handler http.HandlerFunc) {
+		policy := corsPolicy{
+			methods: methods, methodSet: tokenSet(strings.Split(methods, ", ")...),
+			headers: headers, headerSet: tokenSet(strings.Split(strings.ToLower(headers), ", ")...),
+			expose: "ETag, X-AI-Drop-Feedback-Version, Retry-After",
+		}
+		mux.Handle(path, s.feedbackCORS(s.feedbackAdmission(handler), policy))
+	}
+
+	register(feedbackRESTBase+"/schema", http.MethodGet, "Content-Type", s.feedbackSchema)
+	register(feedbackRESTBase+"/summary", http.MethodGet, "Content-Type", s.feedbackSummary)
+	register(feedbackRESTBase+"/threads", http.MethodGet, "Content-Type", s.feedbackThreads)
+	register(feedbackRESTBase+"/threads/{thread}", http.MethodGet, "Content-Type", s.feedbackThread)
+	register(feedbackRESTBase+"/threads/{thread}/comments", "GET, POST", "Content-Type", s.feedbackComments)
+	register(feedbackRESTBase+"/threads/{thread}/events", http.MethodGet, "Content-Type", s.feedbackEvents)
+	register(feedbackRESTBase+"/feedback", http.MethodPost, "Content-Type", s.feedbackCreateREST)
+	register(feedbackViewerBase+"/feedback", http.MethodPost, "Content-Type", s.feedbackCreateWeb)
+	register(feedbackViewerBase+"/threads/{thread}/comments", http.MethodPost, "Content-Type", s.feedbackReplyWeb)
+
+	threadPolicy := corsPolicy{
+		methods: http.MethodPatch, methodSet: tokenSet(http.MethodPatch),
+		headers: "Authorization, Content-Type", headerSet: tokenSet("authorization", "content-type"),
+		expose: "ETag, X-AI-Drop-Feedback-Version, Retry-After",
+	}
+	commentPolicy := corsPolicy{
+		methods: http.MethodPost, methodSet: tokenSet(http.MethodPost),
+		headers: "Authorization, Content-Type", headerSet: tokenSet("authorization", "content-type"),
+		expose: "ETag, X-AI-Drop-Feedback-Version, Retry-After",
+	}
+	threadPath := feedbackManagementBase
+	deletePath := threadPath + "/comments/{comment}/delete"
+	mux.Handle(threadPath, s.feedbackCORS(s.authenticate(s.feedbackAdmission(http.HandlerFunc(s.feedbackModerateThread))), threadPolicy))
+	mux.Handle(deletePath, s.feedbackCORS(s.authenticate(s.feedbackAdmission(http.HandlerFunc(s.feedbackDeleteComment))), commentPolicy))
+}
+
+func (s *server) feedbackCORS(next http.Handler, policy corsPolicy) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		addVary(w.Header(), "Origin")
+		if r.Method == http.MethodOptions {
+			addVary(w.Header(), "Access-Control-Request-Method")
+			addVary(w.Header(), "Access-Control-Request-Headers")
+		}
+
+		origins := r.Header.Values("Origin")
+		if len(origins) > 0 {
+			if !validRequestOrigin(r, s.allowedOrigins) {
+				writeError(w, http.StatusForbidden, "invalid_origin", "Origin must be same-origin on loopback or explicitly allowed")
+				return
+			}
+			allowedOrigin, err := config.NormalizeOrigin(origins[0])
+			if err != nil {
+				writeError(w, http.StatusForbidden, "invalid_origin", "Origin must be a valid HTTP or HTTPS origin")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+			w.Header().Set("Access-Control-Expose-Headers", policy.expose)
+		}
+
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			if len(origins) == 0 || !allowedCORSMethod(r.Header.Get("Access-Control-Request-Method"), policy.methodSet) ||
+				!allowedCORSHeaders(r.Header.Values("Access-Control-Request-Headers"), policy.headerSet) {
+				writeError(w, http.StatusForbidden, "invalid_preflight", "CORS preflight requested an unsupported method or header")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Methods", policy.methods)
+			w.Header().Set("Access-Control-Allow-Headers", policy.headers)
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *server) feedbackAdmission(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		deadline := start.Add(feedbackBudget)
+		release, ok := processFeedbackGate.acquire(deadline)
+		if !ok {
+			w.Header().Set("Retry-After", feedbackRetryAfter)
+			writeError(w, http.StatusTooManyRequests, "feedback_overloaded", "feedback capacity is busy; retry after the indicated delay")
+			return
+		}
+		lease := newFeedbackLease(release)
+		defer lease.done()
+
+		_ = http.NewResponseController(w).SetReadDeadline(deadline)
+		state := feedbackRequestState{deadline: deadline, lease: lease}
+		r = r.WithContext(context.WithValue(r.Context(), feedbackRequestKey{}, state))
+		next.ServeHTTP(w, r)
+	})
+}
+
+type feedbackWorkState uint8
+
+const (
+	feedbackWorkPending feedbackWorkState = iota
+	feedbackWorkRunning
+	feedbackWorkComplete
+	feedbackWorkCanceled
+)
+
+type feedbackWork[T any] struct {
+	mu    sync.Mutex
+	state feedbackWorkState
+	value T
+	err   error
+	done  chan struct{}
+}
+
+func runFeedbackWork[T any](w http.ResponseWriter, r *http.Request, operationID string, write bool, fn func() (T, error)) (T, error, bool) {
+	var zero T
+	request, ok := feedbackState(r)
+	if !ok {
+		return zero, errors.New("feedback admission context is missing"), true
+	}
+	if time.Until(request.deadline) <= 0 {
+		writeFeedbackTimeout(w, operationID, write, false)
+		return zero, nil, false
+	}
+	work := &feedbackWork[T]{done: make(chan struct{})}
+	request.lease.retain()
+	go func() {
+		work.mu.Lock()
+		if work.state == feedbackWorkCanceled {
+			close(work.done)
+			work.mu.Unlock()
+			request.lease.done()
+			return
+		}
+		work.state = feedbackWorkRunning
+		work.mu.Unlock()
+
+		value, err := fn()
+		work.mu.Lock()
+		work.value, work.err, work.state = value, err, feedbackWorkComplete
+		close(work.done)
+		work.mu.Unlock()
+		request.lease.done()
+	}()
+
+	timer := time.NewTimer(time.Until(request.deadline))
+	defer timer.Stop()
+	select {
+	case <-work.done:
+		work.mu.Lock()
+		value, err := work.value, work.err
+		work.mu.Unlock()
+		return value, err, true
+	case <-timer.C:
+		work.mu.Lock()
+		state := work.state
+		if state == feedbackWorkComplete {
+			value, err := work.value, work.err
+			work.mu.Unlock()
+			return value, err, true
+		}
+		if state == feedbackWorkPending {
+			work.state = feedbackWorkCanceled
+		}
+		work.mu.Unlock()
+		writeFeedbackTimeout(w, operationID, write, state == feedbackWorkRunning)
+		return zero, nil, false
+	}
+}
+
+func writeFeedbackTimeout(w http.ResponseWriter, operationID string, write, storageStarted bool) {
+	if write && storageStarted {
+		w.Header().Set("Retry-After", feedbackRetryAfter)
+		writeJSON(w, http.StatusServiceUnavailable, struct {
+			Code        string `json:"code"`
+			Message     string `json:"message"`
+			OperationID string `json:"operation_id"`
+		}{"feedback_outcome_uncertain", "storage work exceeded the response budget; retry the identical intent with this operation_id", operationID})
+		return
+	}
+	w.Header().Set("Retry-After", feedbackRetryAfter)
+	response := struct {
+		Code        string `json:"code"`
+		Message     string `json:"message"`
+		OperationID string `json:"operation_id,omitempty"`
+	}{Code: "feedback_timeout", Message: "feedback work exceeded the response budget before an uncertain write began"}
+	if write {
+		response.OperationID = operationID
+	}
+	writeJSON(w, http.StatusServiceUnavailable, response)
+}
+
+type feedbackHTTPError struct {
+	status  int
+	code    string
+	message string
+}
+
+func (e *feedbackHTTPError) Error() string { return e.code }
+
+func feedbackError(status int, code, message string) error {
+	return &feedbackHTTPError{status, code, message}
+}
+
+func writeFeedbackError(w http.ResponseWriter, err error, operationID string) {
+	var api *feedbackHTTPError
+	if errors.As(err, &api) {
+		writeError(w, api.status, api.code, api.message)
+		return
+	}
+	var uncertain *storage.UncertainFeedbackError
+	if errors.As(err, &uncertain) {
+		w.Header().Set("Retry-After", feedbackRetryAfter)
+		writeJSON(w, http.StatusServiceUnavailable, struct {
+			Code        string `json:"code"`
+			Message     string `json:"message"`
+			OperationID string `json:"operation_id"`
+		}{"feedback_outcome_uncertain", "storage could not confirm the write; retry the identical intent with this operation_id", uncertain.OperationID})
+		return
+	}
+	switch {
+	case errors.Is(err, storage.ErrStoredProjectionUnavailable):
+		writeError(w, http.StatusUnprocessableEntity, "stored_projection_unavailable", "stored projection validation is unavailable")
+	case errors.Is(err, storage.ErrInvalidFeedback):
+		writeError(w, http.StatusBadRequest, "invalid_feedback", "feedback request does not match the published schema or retained source")
+	case errors.Is(err, storage.ErrFeedbackConflict):
+		writeError(w, http.StatusConflict, "idempotency_conflict", "operation_id is already bound to another intent")
+	case errors.Is(err, storage.ErrFeedbackVersion):
+		writeError(w, http.StatusConflict, "stale_version", "expected_version does not match the current thread version")
+	case errors.Is(err, storage.ErrFeedbackState):
+		writeError(w, http.StatusConflict, "state_conflict", "thread already has the requested state")
+	case errors.Is(err, storage.ErrFeedbackUnavailable), errors.Is(err, storage.ErrNotFound):
+		writeError(w, http.StatusNotFound, "feedback_unavailable", "feedback, artifact or retained revision is unavailable")
+	case errors.Is(err, storage.ErrInvalidSlug):
+		writeError(w, http.StatusBadRequest, "invalid_slug", "project or artifact slug is invalid")
+	case errors.Is(err, storage.ErrRevisionStorageUnavailable):
+		w.Header().Set("Retry-After", feedbackRetryAfter)
+		writeError(w, http.StatusServiceUnavailable, "feedback_storage_unavailable", "revision storage is unavailable")
+	case errors.Is(err, storage.ErrHTMLBusy):
+		w.Header().Set("Retry-After", feedbackRetryAfter)
+		writeError(w, http.StatusServiceUnavailable, "feedback_validation_busy", "stored projection validation is busy; retry the same intent")
+	case errors.Is(err, storage.ErrHTMLUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "feedback_validation_unavailable", "retained source validation is unavailable")
+	default:
+		_ = operationID
+		writeError(w, http.StatusInternalServerError, "internal_error", "feedback operation failed")
+	}
+}
+
+func (s *server) feedbackSchema(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if err := requireNoFeedbackQuery(r); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	body, err := json.Marshal(buildFeedbackSchema())
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	w.Header().Set("ETag", feedbackETag("schema", "", 0))
+	w.Header().Set("X-AI-Drop-Feedback-Version", "0")
+	writeFeedbackBody(w, http.StatusOK, body)
+}
+
+func (s *server) feedbackCreateREST(w http.ResponseWriter, r *http.Request) {
+	s.feedbackCreate(w, r, s.repository.RESTFeedback())
+}
+
+func (s *server) feedbackCreateWeb(w http.ResponseWriter, r *http.Request) {
+	s.feedbackCreate(w, r, s.repository.WebFeedback())
+}
+
+func (s *server) feedbackCreate(w http.ResponseWriter, r *http.Request, writer storage.FeedbackWriter) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if err := requireNoFeedbackQuery(r); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	body, ok := readFeedbackJSON(w, r, true)
+	if !ok {
+		return
+	}
+	var input storage.CreateFeedbackInput
+	if err := decodeFeedbackRequest(body, &input); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	result, err, completed := runFeedbackWork(w, r, input.OperationID, true, func() (storage.FeedbackResult, error) {
+		return writer.Create(project, artifact, input)
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	if feedbackDeadlinePassed(r) {
+		writeFeedbackTimeout(w, input.OperationID, true, true)
+		return
+	}
+	setFeedbackWriteHeaders(w, result)
+	writeFeedbackJSON(w, http.StatusCreated, publicFeedbackResult(result))
+}
+
+func (s *server) feedbackReplyWeb(w http.ResponseWriter, r *http.Request) {
+	s.feedbackReply(w, r, s.repository.WebFeedback())
+}
+
+func (s *server) feedbackReplyREST(w http.ResponseWriter, r *http.Request) {
+	s.feedbackReply(w, r, s.repository.RESTFeedback())
+}
+
+func (s *server) feedbackReply(w http.ResponseWriter, r *http.Request, writer storage.FeedbackWriter) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if err := requireNoFeedbackQuery(r); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	body, ok := readFeedbackJSON(w, r, false)
+	if !ok {
+		return
+	}
+	var input storage.PublicReplyFeedbackInput
+	if err := decodeFeedbackRequest(body, &input); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	thread := r.PathValue("thread")
+	if !storage.ValidRevisionID(thread) {
+		writeError(w, http.StatusBadRequest, "invalid_feedback_path", "thread ID must be 32 lowercase hexadecimal characters")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	reply := storage.ReplyFeedbackInput{FeedbackWrite: input.FeedbackWrite, ThreadID: thread, Body: input.Body}
+	result, err, completed := runFeedbackWork(w, r, input.OperationID, true, func() (storage.FeedbackResult, error) {
+		return writer.Reply(project, artifact, reply)
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	if feedbackDeadlinePassed(r) {
+		writeFeedbackTimeout(w, input.OperationID, true, true)
+		return
+	}
+	setFeedbackWriteHeaders(w, result)
+	writeFeedbackJSON(w, http.StatusCreated, publicFeedbackResult(result))
+}
+
+func (s *server) feedbackModerateThread(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPatch {
+		methodNotAllowed(w, http.MethodPatch)
+		return
+	}
+	if err := requireNoFeedbackQuery(r); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	body, ok := readFeedbackJSON(w, r, false)
+	if !ok {
+		return
+	}
+	var input storage.PublicThreadModerationInput
+	if err := decodeFeedbackRequest(body, &input); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	thread := r.PathValue("thread")
+	if !storage.ValidRevisionID(thread) {
+		writeError(w, http.StatusBadRequest, "invalid_feedback_path", "thread ID must be 32 lowercase hexadecimal characters")
+		return
+	}
+	var action storage.FeedbackAction
+	switch input.Action {
+	case storage.FeedbackResolved:
+		action = storage.FeedbackResolved
+	case storage.FeedbackReopened:
+		action = storage.FeedbackReopened
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_feedback", "action must be resolve or reopen")
+		return
+	}
+	if input.ExpectedVersion == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_feedback", "expected_version must be a positive uint64")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	moderation := storage.ModerateFeedbackInput{
+		FeedbackWrite: input.FeedbackWrite, ThreadID: thread,
+		Action: action, ExpectedVersion: input.ExpectedVersion,
+	}
+	result, err, completed := runFeedbackWork(w, r, input.OperationID, true, func() (storage.FeedbackResult, error) {
+		return s.repository.ManagementRESTFeedback().Moderate(project, artifact, moderation)
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	if feedbackDeadlinePassed(r) {
+		writeFeedbackTimeout(w, input.OperationID, true, true)
+		return
+	}
+	setFeedbackWriteHeaders(w, result)
+	writeFeedbackJSON(w, http.StatusOK, publicFeedbackResult(result))
+}
+
+func (s *server) feedbackDeleteComment(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if err := requireNoFeedbackQuery(r); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	body, ok := readFeedbackJSON(w, r, false)
+	if !ok {
+		return
+	}
+	var input storage.PublicCommentDeletionInput
+	if err := decodeFeedbackRequest(body, &input); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	thread, comment := r.PathValue("thread"), r.PathValue("comment")
+	if !storage.ValidRevisionID(thread) || !storage.ValidRevisionID(comment) {
+		writeError(w, http.StatusBadRequest, "invalid_feedback_path", "thread and comment IDs must be 32 lowercase hexadecimal characters")
+		return
+	}
+	if input.ExpectedVersion == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_feedback", "expected_version must be a positive uint64")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	moderation := storage.ModerateFeedbackInput{
+		FeedbackWrite: input.FeedbackWrite, ThreadID: thread, CommentID: comment,
+		Action: storage.FeedbackCommentDeleted, ExpectedVersion: input.ExpectedVersion,
+	}
+	result, err, completed := runFeedbackWork(w, r, input.OperationID, true, func() (storage.FeedbackResult, error) {
+		return s.repository.ManagementRESTFeedback().Moderate(project, artifact, moderation)
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, input.OperationID)
+		return
+	}
+	if feedbackDeadlinePassed(r) {
+		writeFeedbackTimeout(w, input.OperationID, true, true)
+		return
+	}
+	setFeedbackWriteHeaders(w, result)
+	writeFeedbackJSON(w, http.StatusOK, publicFeedbackResult(result))
+}
+
+func feedbackDeadlinePassed(r *http.Request) bool {
+	state, ok := feedbackState(r)
+	return !ok || !time.Now().Before(state.deadline)
+}
+
+func setFeedbackWriteHeaders(w http.ResponseWriter, result storage.FeedbackResult) {
+	w.Header().Set("X-AI-Drop-Feedback-Version", strconv.FormatUint(result.Sequence, 10))
+}
+
+func writeFeedbackJSON(w http.ResponseWriter, status int, value any) {
+	body, err := json.Marshal(value)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "feedback response could not be encoded")
+		return
+	}
+	writeFeedbackBody(w, status, body)
+}
+
+func writeFeedbackBody(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func readFeedbackJSON(w http.ResponseWriter, r *http.Request, anchor bool) ([]byte, bool) {
+	contentTypes := r.Header.Values("Content-Type")
+	if len(contentTypes) != 1 {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "exactly one application/json Content-Type is required")
+		return nil, false
+	}
+	mediaType, params, err := mime.ParseMediaType(contentTypes[0])
+	if err != nil || mediaType != "application/json" || len(params) > 1 ||
+		(len(params) == 1 && (params["charset"] == "" || !strings.EqualFold(params["charset"], "utf-8"))) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "writes require application/json with optional UTF-8 charset")
+		return nil, false
+	}
+	encodings := r.Header.Values("Content-Encoding")
+	if len(encodings) > 1 || (len(encodings) == 1 && !strings.EqualFold(strings.TrimSpace(encodings[0]), "identity")) {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_content_encoding", "request content encoding must be identity")
+		return nil, false
+	}
+	if r.ContentLength > feedbackRawBodyLimit {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "raw JSON body exceeds 8192 bytes")
+		return nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, feedbackRawBodyLimit))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "raw JSON body exceeds 8192 bytes")
+		} else if feedbackDeadlinePassed(r) {
+			writeFeedbackTimeout(w, "", true, false)
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_body", "request body could not be read")
+		}
+		return nil, false
+	}
+	if len(body) == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_feedback", "request body must be one JSON object")
+		return nil, false
+	}
+	if anchor {
+		value, found, err := rawTopLevelJSONField(body, "anchor")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_feedback", "request body must be one strict JSON object")
+			return nil, false
+		}
+		if found && len(value) > feedbackAnchorLimit {
+			writeError(w, http.StatusRequestEntityTooLarge, "anchor_too_large", "raw anchor value exceeds 2048 bytes")
+			return nil, false
+		}
+	}
+	return body, true
+}
+
+func decodeFeedbackRequest(body []byte, target any) error {
+	if err := json.Unmarshal(body, target); err != nil {
+		return fmt.Errorf("%w: request JSON is malformed or does not match the published schema", storage.ErrInvalidFeedback)
+	}
+	return nil
+}
+
+func rawTopLevelJSONField(body []byte, wanted string) ([]byte, bool, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return nil, false, errors.New("not an object")
+	}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, false, err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, false, errors.New("invalid object key")
+		}
+		start, err := jsonValueStart(body, int(decoder.InputOffset()))
+		if err != nil {
+			return nil, false, err
+		}
+		if err := skipJSONValue(decoder); err != nil {
+			return nil, false, err
+		}
+		end := int(decoder.InputOffset())
+		if key == wanted {
+			return body[start:end], true, nil
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, false, err
+	}
+	return nil, false, nil
+}
+
+func jsonValueStart(body []byte, offset int) (int, error) {
+	for offset < len(body) && isJSONSpace(body[offset]) {
+		offset++
+	}
+	if offset >= len(body) || body[offset] != ':' {
+		return 0, errors.New("missing JSON colon")
+	}
+	offset++
+	for offset < len(body) && isJSONSpace(body[offset]) {
+		offset++
+	}
+	if offset >= len(body) {
+		return 0, errors.New("missing JSON value")
+	}
+	return offset, nil
+}
+
+func isJSONSpace(value byte) bool {
+	return value == ' ' || value == '\t' || value == '\r' || value == '\n'
+}
+
+func skipJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		for decoder.More() {
+			if _, err := decoder.Token(); err != nil {
+				return err
+			}
+			if err := skipJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err = decoder.Token()
+		return err
+	case '[':
+		for decoder.More() {
+			if err := skipJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+		_, err = decoder.Token()
+		return err
+	default:
+		return errors.New("unexpected JSON delimiter")
+	}
+}
+
+func requireNoFeedbackQuery(r *http.Request) error {
+	if len(r.URL.RawQuery) != 0 || r.URL.ForceQuery {
+		return feedbackError(http.StatusBadRequest, "invalid_query", "this route does not accept query parameters")
+	}
+	return nil
+}
+
+type feedbackQuery struct {
+	revisionID string
+	limit      int
+	cursor     string
+}
+
+func parseFeedbackQuery(r *http.Request, paginated bool) (feedbackQuery, error) {
+	query := feedbackQuery{limit: feedbackPageDefault}
+	if len(r.URL.RawQuery) > feedbackQueryLimit {
+		return query, feedbackError(http.StatusBadRequest, "invalid_query", "raw query exceeds 1024 bytes")
+	}
+	if len(r.URL.RawQuery) == 0 {
+		if r.URL.ForceQuery {
+			return query, feedbackError(http.StatusBadRequest, "invalid_query", "empty query parameters are not allowed")
+		}
+		return query, nil
+	}
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return query, feedbackError(http.StatusBadRequest, "invalid_query", "query encoding is malformed")
+	}
+	for key, entries := range values {
+		if key != "revision_id" && (!paginated || (key != "limit" && key != "cursor")) {
+			return query, feedbackError(http.StatusBadRequest, "invalid_query", "query contains an unknown parameter")
+		}
+		if len(entries) != 1 || entries[0] == "" {
+			if key == "cursor" && len(entries) == 1 {
+				return query, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor must be nonempty unpadded base64url")
+			}
+			return query, feedbackError(http.StatusBadRequest, "invalid_query", "query parameters must be present once and nonempty")
+		}
+		switch key {
+		case "revision_id":
+			if !storage.ValidRevisionID(entries[0]) {
+				return query, feedbackError(http.StatusBadRequest, "invalid_query", "revision_id must be 32 lowercase hexadecimal characters")
+			}
+			query.revisionID = entries[0]
+		case "limit":
+			if !canonicalLimit(entries[0]) {
+				return query, feedbackError(http.StatusBadRequest, "invalid_query", "limit must be canonical decimal 1 through 100")
+			}
+			query.limit, _ = strconv.Atoi(entries[0])
+		case "cursor":
+			if len(entries[0]) > feedbackCursorLimit {
+				return query, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor exceeds 256 unpadded base64url characters")
+			}
+			query.cursor = entries[0]
+		}
+	}
+	return query, nil
+}
+
+func canonicalLimit(value string) bool {
+	if value == "0" || len(value) == 0 || (len(value) > 1 && value[0] == '0') {
+		return false
+	}
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(value)
+	return err == nil && n >= 1 && n <= feedbackPageMax
+}
+
+type feedbackReadState struct {
+	identity storage.LatestIdentity
+	view     *storage.FeedbackView
+}
+
+type feedbackReadOutput struct {
+	body    []byte
+	etag    string
+	version uint64
+}
+
+type feedbackSummaryResponse struct {
+	ArtifactID          string `json:"artifact_id"`
+	RevisionID          string `json:"revision_id,omitempty"`
+	Version             uint64 `json:"version"`
+	ThreadCount         int    `json:"thread_count"`
+	OpenThreadCount     int    `json:"open_thread_count"`
+	ResolvedThreadCount int    `json:"resolved_thread_count"`
+	CommentCount        int    `json:"comment_count"`
+}
+
+type feedbackThreadResponse struct {
+	Thread       storage.FeedbackThread      `json:"thread"`
+	CreatedBy    storage.FeedbackAttribution `json:"created_by"`
+	CommentCount int                         `json:"comment_count"`
+}
+
+type feedbackStats struct {
+	threads          int
+	open             int
+	resolved         int
+	comments         int
+	commentsByThread map[string]int
+	createdBy        map[string]storage.FeedbackAttribution
+}
+
+func (s *server) feedbackSummary(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	query, err := parseFeedbackQuery(r, false)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
+		state, err := s.loadFeedbackReadState(project, artifact)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		if query.revisionID != "" && !state.view.HasRevision(query.revisionID) {
+			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "retained revision is unavailable")
+		}
+		stats := collectFeedbackStats(state.view, query.revisionID)
+		response := feedbackSummaryResponse{
+			ArtifactID: state.identity.ArtifactID, RevisionID: query.revisionID,
+			Version: state.view.Version(), ThreadCount: stats.threads,
+			OpenThreadCount: stats.open, ResolvedThreadCount: stats.resolved, CommentCount: stats.comments,
+		}
+		body, err := json.Marshal(response)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		representation := "summary|revision=" + query.revisionID
+		return feedbackReadOutput{
+			body: body, version: state.view.Version(),
+			etag: feedbackETag("summary", state.identity.ArtifactID, state.view.Version(), representation),
+		}, nil
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	writeFeedbackReadOutput(w, output)
+}
+
+func (s *server) feedbackThreads(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	query, err := parseFeedbackQuery(r, true)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	cursor, err := decodeFeedbackCursor(query.cursor)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
+		state, err := s.loadFeedbackReadState(project, artifact)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		if query.revisionID != "" && !state.view.HasRevision(query.revisionID) {
+			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "retained revision is unavailable")
+		}
+		if err := validateFeedbackCursor(cursor, state.identity.ArtifactID, state.view.Version(), "threads", query.revisionID, "", query.limit); err != nil {
+			return feedbackReadOutput{}, err
+		}
+		stats := collectFeedbackStats(state.view, query.revisionID)
+		items, next, _, err := paginateFeedback(state.view, state.identity.ArtifactID, "threads", query.revisionID, "", query.limit, cursorLastSequence(cursor), "threads", func(sequence uint64, event storage.FeedbackEvent) (any, bool) {
+			if event.Action != storage.FeedbackCreated || (query.revisionID != "" && event.RevisionID != query.revisionID) {
+				return nil, false
+			}
+			thread, ok := state.view.Thread(event.ThreadID)
+			if !ok {
+				return nil, false
+			}
+			return feedbackThreadResponse{
+				Thread: publicFeedbackThread(thread), CreatedBy: event.FeedbackAttribution,
+				CommentCount: stats.commentsByThread[event.ThreadID],
+			}, true
+		})
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		body, err := feedbackPageBody(state.identity.ArtifactID, state.view.Version(), "threads", items, next)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		representation := fmt.Sprintf("threads|revision=%s|limit=%d|cursor=%s", query.revisionID, query.limit, query.cursor)
+		return feedbackReadOutput{body, feedbackETag("threads", state.identity.ArtifactID, state.view.Version(), representation), state.view.Version()}, nil
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	writeFeedbackReadOutput(w, output)
+}
+
+func (s *server) feedbackThread(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	query, err := parseFeedbackQuery(r, false)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	threadID := r.PathValue("thread")
+	if !storage.ValidRevisionID(threadID) {
+		writeError(w, http.StatusBadRequest, "invalid_feedback_path", "thread ID must be 32 lowercase hexadecimal characters")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
+		state, err := s.loadFeedbackReadState(project, artifact)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		thread, found := state.view.Thread(threadID)
+		if !found || (query.revisionID != "" && query.revisionID != thread.RevisionID) {
+			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "thread or retained revision is unavailable")
+		}
+		stats := collectFeedbackStats(state.view, thread.RevisionID)
+		response := feedbackThreadResponse{
+			Thread: publicFeedbackThread(thread), CreatedBy: stats.createdBy[threadID],
+			CommentCount: stats.commentsByThread[threadID],
+		}
+		body, err := json.Marshal(response)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		representation := "thread|id=" + threadID + "|revision=" + thread.RevisionID
+		return feedbackReadOutput{body, feedbackETag("thread", state.identity.ArtifactID, state.view.Version(), representation), state.view.Version()}, nil
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	writeFeedbackReadOutput(w, output)
+}
+
+func (s *server) feedbackComments(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		s.feedbackReplyREST(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, "GET, POST")
+		return
+	}
+	query, err := parseFeedbackQuery(r, true)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	cursor, err := decodeFeedbackCursor(query.cursor)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	threadID := r.PathValue("thread")
+	if !storage.ValidRevisionID(threadID) {
+		writeError(w, http.StatusBadRequest, "invalid_feedback_path", "thread ID must be 32 lowercase hexadecimal characters")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
+		state, err := s.loadFeedbackReadState(project, artifact)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		thread, found := state.view.Thread(threadID)
+		if !found || (query.revisionID != "" && query.revisionID != thread.RevisionID) {
+			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "thread or retained revision is unavailable")
+		}
+		revisionFilter := thread.RevisionID
+		if err := validateFeedbackCursor(cursor, state.identity.ArtifactID, state.view.Version(), "comments", revisionFilter, threadID, query.limit); err != nil {
+			return feedbackReadOutput{}, err
+		}
+		items, next, _, err := paginateFeedback(state.view, state.identity.ArtifactID, "comments", revisionFilter, threadID, query.limit, cursorLastSequence(cursor), "comments", func(_ uint64, event storage.FeedbackEvent) (any, bool) {
+			if event.ThreadID != threadID || (event.Action != storage.FeedbackCreated && event.Action != storage.FeedbackReplied) || event.Deleted {
+				return nil, false
+			}
+			comment, ok := state.view.Comment(event.CommentID)
+			if !ok {
+				return nil, false
+			}
+			return publicFeedbackResult(comment), true
+		})
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		body, err := feedbackPageBody(state.identity.ArtifactID, state.view.Version(), "comments", items, next)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		representation := fmt.Sprintf("comments|thread=%s|revision=%s|limit=%d|cursor=%s", threadID, revisionFilter, query.limit, query.cursor)
+		return feedbackReadOutput{body, feedbackETag("comments", state.identity.ArtifactID, state.view.Version(), representation), state.view.Version()}, nil
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	writeFeedbackReadOutput(w, output)
+}
+
+func (s *server) feedbackEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	query, err := parseFeedbackQuery(r, true)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	cursor, err := decodeFeedbackCursor(query.cursor)
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	threadID := r.PathValue("thread")
+	if !storage.ValidRevisionID(threadID) {
+		writeError(w, http.StatusBadRequest, "invalid_feedback_path", "thread ID must be 32 lowercase hexadecimal characters")
+		return
+	}
+	project, artifact := r.PathValue("project"), r.PathValue("artifact")
+	if err := validateFeedbackPath(project, artifact); err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
+		state, err := s.loadFeedbackReadState(project, artifact)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		thread, found := state.view.Thread(threadID)
+		if !found || (query.revisionID != "" && query.revisionID != thread.RevisionID) {
+			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "thread or retained revision is unavailable")
+		}
+		revisionFilter := thread.RevisionID
+		if err := validateFeedbackCursor(cursor, state.identity.ArtifactID, state.view.Version(), "events", revisionFilter, threadID, query.limit); err != nil {
+			return feedbackReadOutput{}, err
+		}
+		items, next, _, err := paginateFeedback(state.view, state.identity.ArtifactID, "events", revisionFilter, threadID, query.limit, cursorLastSequence(cursor), "events", func(_ uint64, event storage.FeedbackEvent) (any, bool) {
+			if event.ThreadID != threadID {
+				return nil, false
+			}
+			return publicFeedbackEvent(event), true
+		})
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		body, err := feedbackPageBody(state.identity.ArtifactID, state.view.Version(), "events", items, next)
+		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		representation := fmt.Sprintf("events|thread=%s|revision=%s|limit=%d|cursor=%s", threadID, revisionFilter, query.limit, query.cursor)
+		return feedbackReadOutput{body, feedbackETag("events", state.identity.ArtifactID, state.view.Version(), representation), state.view.Version()}, nil
+	})
+	if !completed {
+		return
+	}
+	if err != nil {
+		writeFeedbackError(w, err, "")
+		return
+	}
+	writeFeedbackReadOutput(w, output)
+}
+
+func (s *server) loadFeedbackReadState(project, artifact string) (feedbackReadState, error) {
+	identity, err := s.repository.GetLatestIdentity(project, artifact)
+	if err != nil {
+		return feedbackReadState{}, err
+	}
+	view, err := s.repository.ReadFeedback(storage.FeedbackArtifact{
+		Project: project, Artifact: artifact, ArtifactID: identity.ArtifactID,
+	})
+	if err != nil {
+		return feedbackReadState{}, err
+	}
+	return feedbackReadState{identity: identity, view: view}, nil
+}
+
+func collectFeedbackStats(view *storage.FeedbackView, revisionFilter string) feedbackStats {
+	stats := feedbackStats{
+		commentsByThread: make(map[string]int), createdBy: make(map[string]storage.FeedbackAttribution),
+	}
+	for sequence := uint64(1); sequence <= view.Version(); sequence++ {
+		event, ok := view.Event(sequence)
+		if !ok {
+			continue
+		}
+		if event.Action == storage.FeedbackCreated {
+			thread, found := view.Thread(event.ThreadID)
+			if !found || (revisionFilter != "" && thread.RevisionID != revisionFilter) {
+				continue
+			}
+			stats.threads++
+			if thread.State == storage.FeedbackStateOpen {
+				stats.open++
+			} else if thread.State == storage.FeedbackStateResolved {
+				stats.resolved++
+			}
+			stats.createdBy[event.ThreadID] = event.FeedbackAttribution
+		}
+		if (event.Action == storage.FeedbackCreated || event.Action == storage.FeedbackReplied) && !event.Deleted &&
+			(revisionFilter == "" || event.RevisionID == revisionFilter) {
+			stats.comments++
+			stats.commentsByThread[event.ThreadID]++
+		}
+	}
+	return stats
+}
+
+func publicFeedbackContext(value storage.FeedbackContext) storage.FeedbackContext {
+	value.Contributions = nil
+	return value
+}
+
+func publicFeedbackThread(value storage.FeedbackThread) storage.FeedbackThread {
+	value.Context = publicFeedbackContext(value.Context)
+	return value
+}
+
+func publicFeedbackEvent(value storage.FeedbackEvent) storage.FeedbackEvent {
+	value.Context = publicFeedbackContext(value.Context)
+	return value
+}
+
+func publicFeedbackResult(value storage.FeedbackResult) storage.FeedbackResult {
+	value.FeedbackEvent = publicFeedbackEvent(value.FeedbackEvent)
+	return value
+}
+
+func writeFeedbackReadOutput(w http.ResponseWriter, output feedbackReadOutput) {
+	w.Header().Set("ETag", output.etag)
+	w.Header().Set("X-AI-Drop-Feedback-Version", strconv.FormatUint(output.version, 10))
+	writeFeedbackBody(w, http.StatusOK, output.body)
+}
+
+type feedbackPageItem struct {
+	sequence uint64
+	value    any
+}
+
+func paginateFeedback(view *storage.FeedbackView, artifactID, viewName, revisionID, threadID string, limit int, after uint64, field string, selectItem func(uint64, storage.FeedbackEvent) (any, bool)) ([]any, string, uint64, error) {
+	items := make([]any, 0, limit)
+	last := after
+	more := false
+	for sequence := after + 1; sequence <= view.Version(); sequence++ {
+		event, ok := view.Event(sequence)
+		if !ok {
+			continue
+		}
+		value, selected := selectItem(sequence, event)
+		if !selected {
+			continue
+		}
+		if len(items) == limit {
+			more = true
+			break
+		}
+		candidate := append(append([]any(nil), items...), value)
+		body, err := feedbackPageBody(artifactID, view.Version(), field, candidate, strings.Repeat("A", feedbackCursorLimit))
+		if err != nil {
+			return nil, "", last, err
+		}
+		if len(body) > feedbackPageLimit {
+			if len(items) == 0 {
+				return nil, "", last, feedbackError(http.StatusInternalServerError, "feedback_page_item_too_large", "a stored feedback item exceeds the page response limit")
+			}
+			more = true
+			break
+		}
+		items = append(items, value)
+		last = sequence
+	}
+	if !more {
+		return items, "", last, nil
+	}
+	cursor, err := encodeFeedbackCursor(feedbackCursor{
+		CursorVersion: 1, View: viewName, ArtifactID: artifactID, RevisionID: revisionID,
+		ThreadID: threadID, Limit: limit, SnapshotVersion: view.Version(), LastSequence: last,
+	})
+	if err != nil {
+		return nil, "", last, err
+	}
+	return items, cursor, last, nil
+}
+
+func feedbackPageBody(artifactID string, version uint64, field string, items []any, next string) ([]byte, error) {
+	envelope := map[string]any{
+		"artifact_id": artifactID,
+		"version":     version,
+		field:         items,
+	}
+	if next != "" {
+		envelope["next_cursor"] = next
+	}
+	return json.Marshal(envelope)
+}
+
+type feedbackCursor struct {
+	CursorVersion   int    `json:"cursor_version"`
+	View            string `json:"view"`
+	ArtifactID      string `json:"artifact_id"`
+	RevisionID      string `json:"revision_id"`
+	ThreadID        string `json:"thread_id"`
+	Limit           int    `json:"limit"`
+	SnapshotVersion uint64 `json:"snapshot_version"`
+	LastSequence    uint64 `json:"last_sequence"`
+}
+
+func encodeFeedbackCursor(cursor feedbackCursor) (string, error) {
+	body, err := json.Marshal(cursor)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(body)
+	if len(encoded) > feedbackCursorLimit {
+		return "", feedbackError(http.StatusInternalServerError, "feedback_cursor_too_large", "feedback cursor exceeds its published bound")
+	}
+	return encoded, nil
+}
+
+func decodeFeedbackCursor(value string) (*feedbackCursor, error) {
+	if value == "" {
+		return nil, nil
+	}
+	if len(value) > feedbackCursorLimit {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor exceeds 256 unpadded base64url characters")
+	}
+	body, err := base64.RawURLEncoding.Strict().DecodeString(value)
+	if err != nil || base64.RawURLEncoding.EncodeToString(body) != value {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor is not canonical unpadded base64url")
+	}
+	var cursor feedbackCursor
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cursor); err != nil {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor payload is malformed")
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor must contain one JSON object")
+	}
+	if err := validateStrictJSONObject(body); err != nil {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor payload is ambiguous")
+	}
+	if cursor.CursorVersion != 1 || !storage.ValidRevisionID(cursor.ArtifactID) ||
+		(cursor.RevisionID != "" && !storage.ValidRevisionID(cursor.RevisionID)) ||
+		(cursor.ThreadID != "" && !storage.ValidRevisionID(cursor.ThreadID)) ||
+		(cursor.View != "threads" && cursor.View != "comments" && cursor.View != "events") ||
+		cursor.Limit < 1 || cursor.Limit > feedbackPageMax || cursor.SnapshotVersion == 0 ||
+		cursor.LastSequence == 0 || cursor.LastSequence > cursor.SnapshotVersion {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor payload does not match the published cursor schema")
+	}
+	return &cursor, nil
+}
+
+func validateStrictJSONObject(body []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	token, err := decoder.Token()
+	if err != nil || token != json.Delim('{') {
+		return errors.New("JSON value is not an object")
+	}
+	if err := walkStrictJSONObject(decoder); err != nil {
+		return err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return errors.New("trailing JSON value")
+	}
+	return nil
+}
+
+func walkStrictJSON(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token == nil {
+		return errors.New("null value")
+	}
+	delim, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		return walkStrictJSONObject(decoder)
+	case '[':
+		for decoder.More() {
+			if err := walkStrictJSON(decoder); err != nil {
+				return err
+			}
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return errors.New("unterminated array")
+		}
+	default:
+		return errors.New("unexpected JSON delimiter")
+	}
+	return nil
+}
+
+func walkStrictJSONObject(decoder *json.Decoder) error {
+	seen := make(map[string]struct{})
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyToken.(string)
+		if !ok || strings.Trim(key, "abcdefghijklmnopqrstuvwxyz_0123456789") != "" {
+			return errors.New("noncanonical object key")
+		}
+		if _, ok := seen[key]; ok {
+			return errors.New("duplicate object key")
+		}
+		seen[key] = struct{}{}
+		if err := walkStrictJSON(decoder); err != nil {
+			return err
+		}
+	}
+	closing, err := decoder.Token()
+	if err != nil || closing != json.Delim('}') {
+		return errors.New("unterminated object")
+	}
+	return nil
+}
+
+func validateFeedbackCursor(cursor *feedbackCursor, artifactID string, version uint64, viewName, revisionID, threadID string, limit int) error {
+	if cursor == nil {
+		return nil
+	}
+	if cursor.ArtifactID != artifactID || cursor.SnapshotVersion != version {
+		return feedbackError(http.StatusConflict, "stale_cursor", "feedback changed or the artifact was recreated; restart from the first page")
+	}
+	if cursor.View != viewName || cursor.RevisionID != revisionID || cursor.ThreadID != threadID || cursor.Limit != limit {
+		return feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor belongs to a different view, filter, thread or limit")
+	}
+	return nil
+}
+
+func cursorLastSequence(cursor *feedbackCursor) uint64 {
+	if cursor == nil {
+		return 0
+	}
+	return cursor.LastSequence
+}
+
+func validateFeedbackPath(project, artifact string) error {
+	if err := storage.ValidateSlug(project); err != nil {
+		return err
+	}
+	return storage.ValidateSlug(artifact)
+}
+
+func feedbackETag(view, artifactID string, version uint64, representation ...string) string {
+	variant := ""
+	if len(representation) > 0 {
+		variant = representation[0]
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("feedback-etag-v1\x00%s\x00%s\x00%d\x00%s", view, artifactID, version, variant)))
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}
+
+func buildFeedbackSchema() map[string]any {
+	id := map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "32 lowercase hexadecimal characters"}
+	sha := map[string]any{"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "lowercase SHA-256 digest"}
+	quote := map[string]any{"type": "string", "minLength": 1, "maxLength": feedbackAnchorLimit, "x-maxUtf8Bytes": feedbackAnchorLimit}
+	authorFields := map[string]any{
+		"author_id":   map[string]any{"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]*$", "description": "optional declared participant ID; it grants no privilege"},
+		"author_name": map[string]any{"type": "string", "maxLength": 128, "x-maxUtf8Bytes": 512, "description": "optional display name, at most 128 Unicode scalars and 512 UTF-8 bytes"},
+		"author_kind": map[string]any{"type": "string", "enum": []string{"human", "agent", "unknown"}},
+	}
+	writeFields := func() map[string]any {
+		fields := map[string]any{
+			"artifact_id":  id,
+			"revision_id":  id,
+			"operation_id": id,
+			"body":         map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "x-maxUtf8Bytes": 4096, "description": "plain text; nonblank after trimming and no NUL"},
+		}
+		for key, value := range authorFields {
+			fields[key] = value
+		}
+		return fields
+	}
+	object := func(required []string, properties map[string]any) map[string]any {
+		return map[string]any{"type": "object", "required": required, "properties": properties, "additionalProperties": false}
+	}
+	anchor := map[string]any{
+		"type": "object",
+		"oneOf": []any{
+			map[string]any{"$ref": "#/$defs/revision_only_anchor"},
+			map[string]any{"$ref": "#/$defs/live_hint_anchor"},
+			map[string]any{"$ref": "#/$defs/stored_projection_anchor"},
+			map[string]any{"$ref": "#/$defs/markdown_source_anchor"},
+			map[string]any{"$ref": "#/$defs/markdown_rendered_anchor"},
+		},
+		"x-maxRawBytes": feedbackAnchorLimit,
+		"description":   "client selects an anchor type; verification status and channel are server-owned",
+	}
+	createFields := writeFields()
+	createFields["anchor"] = anchor
+	replyFields := writeFields()
+	threadModerationFields := map[string]any{
+		"artifact_id": id, "revision_id": id, "operation_id": id,
+		"action":           map[string]any{"type": "string", "enum": []string{"resolve", "reopen"}},
+		"expected_version": map[string]any{"type": "integer", "minimum": json.Number("1"), "maximum": json.Number("18446744073709551615"), "description": "positive uint64 thread version"},
+	}
+	commentDeleteFields := map[string]any{
+		"artifact_id": id, "revision_id": id, "operation_id": id,
+		"expected_version": map[string]any{"type": "integer", "minimum": json.Number("1"), "maximum": json.Number("18446744073709551615"), "description": "positive uint64 thread version"},
+	}
+	for key, value := range authorFields {
+		threadModerationFields[key] = value
+		commentDeleteFields[key] = value
+	}
+	queryRevision := map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$"}
+	queryLimit := map[string]any{"type": "string", "pattern": "^(?:[1-9]|[1-9][0-9]|100)$", "default": "50", "description": "canonical decimal count of whole items, 1–100"}
+	queryCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url cursor"}
+	return map[string]any{
+		"$schema":        "https://json-schema.org/draft/2020-12/schema",
+		"schema_version": 1,
+		"service":        "AI Drop public feedback API",
+		"bases": map[string]any{
+			"rest":         feedbackRESTBase,
+			"viewer_write": feedbackViewerBase,
+			"management":   "/api/v1/projects/{project}/artifacts/{artifact}",
+		},
+		"path_parameters": map[string]any{
+			"project":  map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$", "description": "lowercase ASCII kebab-case project slug"},
+			"artifact": map[string]any{"type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$", "description": "lowercase ASCII kebab-case artifact slug"},
+			"thread":   id,
+			"comment":  id,
+		},
+		"limits": map[string]any{
+			"raw_json_bytes":                          feedbackRawBodyLimit,
+			"comment_utf8_bytes":                      4096,
+			"raw_anchor_value_bytes":                  feedbackAnchorLimit,
+			"raw_query_bytes":                         feedbackQueryLimit,
+			"cursor_unpadded_base64url_chars":         feedbackCursorLimit,
+			"page_serialized_json_bytes":              feedbackPageLimit,
+			"page_items_default":                      feedbackPageDefault,
+			"page_items_max":                          feedbackPageMax,
+			"active_feedback_operations_process_wide": feedbackActiveLimit,
+			"queued_feedback_operations_process_wide": feedbackQueueLimit,
+			"queue_wait_ms":                           feedbackQueueWait.Milliseconds(),
+			"response_budget_ms":                      feedbackBudget.Milliseconds(),
+			"retry_after_seconds":                     2,
+		},
+		"queries": map[string]any{
+			"summary":  map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
+			"threads":  map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
+			"thread":   map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
+			"comments": map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
+			"events":   map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
+			"rules": []string{
+				"revision_id must identify a retained revision; omission selects artifact-wide summary/list and the scoped thread revision for comments/events",
+				"only paginated routes accept limit and cursor; all writes and schema discovery reject every query parameter",
+				"duplicate, unknown, blank and malformed parameters are rejected; limit is canonical decimal",
+			},
+		},
+		"cursor": map[string]any{
+			"encoding": "unpadded base64url of one strict JSON object",
+			"tuple": object(
+				[]string{"cursor_version", "view", "artifact_id", "revision_id", "thread_id", "limit", "snapshot_version", "last_sequence"},
+				map[string]any{
+					"cursor_version":   map[string]any{"const": 1},
+					"view":             map[string]any{"type": "string", "enum": []string{"threads", "comments", "events"}},
+					"artifact_id":      id,
+					"revision_id":      map[string]any{"oneOf": []any{id, map[string]any{"const": ""}}},
+					"thread_id":        map[string]any{"oneOf": []any{id, map[string]any{"const": ""}}},
+					"limit":            map[string]any{"type": "integer", "minimum": 1, "maximum": feedbackPageMax},
+					"snapshot_version": map[string]any{"type": "integer", "minimum": 1},
+					"last_sequence":    map[string]any{"type": "integer", "minimum": 1},
+				},
+			),
+			"binding": []string{"view", "artifact_id", "revision_id filter", "thread_id", "effective limit", "snapshot_version", "last_sequence"},
+			"order":   "ascending create/comment/event sequence; a mutation or recreated artifact makes a cursor stale",
+		},
+		"operations": map[string]any{
+			"schema":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/schema", "query": "none"},
+			"summary":        map[string]any{"method": "GET", "path": feedbackRESTBase + "/summary", "query": "queries.summary"},
+			"threads":        map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads", "query": "queries.threads", "response_items": "threads"},
+			"thread":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}", "query": "queries.thread"},
+			"comments":       map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}/comments", "query": "queries.comments", "response_items": "comments", "deleted_comments": "omitted"},
+			"events":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}/events", "query": "queries.events", "response_items": "events", "comment_bodies": "never included; deletion tombstones are body-free"},
+			"create":         map[string]any{"method": "POST", "path": feedbackRESTBase + "/feedback", "content_type": "one application/json with optional charset=UTF-8", "content_encoding": "absent or identity", "request_schema": object([]string{"artifact_id", "revision_id", "operation_id", "anchor", "body"}, createFields)},
+			"reply":          map[string]any{"method": "POST", "path": feedbackRESTBase + "/threads/{thread}/comments", "content_type": "one application/json with optional charset=UTF-8", "content_encoding": "absent or identity", "request_schema": object([]string{"artifact_id", "revision_id", "operation_id", "body"}, replyFields), "thread_id": "selected by path; request body thread_id is rejected"},
+			"viewer_create":  map[string]any{"method": "POST", "path": feedbackViewerBase + "/feedback", "request_schema": "operations.create.request_schema", "channel": "web"},
+			"viewer_reply":   map[string]any{"method": "POST", "path": feedbackViewerBase + "/threads/{thread}/comments", "request_schema": "operations.reply.request_schema", "channel": "web"},
+			"resolve_reopen": map[string]any{"method": "PATCH", "path": feedbackManagementBase, "bearer_required": true, "content_type": "one application/json with optional charset=UTF-8", "content_encoding": "absent or identity", "request_schema": object([]string{"artifact_id", "revision_id", "operation_id", "action", "expected_version"}, threadModerationFields), "action": []string{"resolve", "reopen"}},
+			"delete_comment": map[string]any{"method": "POST", "path": feedbackManagementBase + "/comments/{comment}/delete", "bearer_required": true, "content_type": "one application/json with optional charset=UTF-8", "content_encoding": "absent or identity", "request_schema": object([]string{"artifact_id", "revision_id", "operation_id", "expected_version"}, commentDeleteFields), "action": "selected by path"},
+		},
+		"$defs": feedbackAnchorDefinitions(id, sha, quote),
+		"response_contract": map[string]any{
+			"cache_control": "no-store",
+			"read_headers":  map[string]any{"ETag": "strong representation-specific entity tag", "X-AI-Drop-Feedback-Version": "decimal snapshot version", "Retry-After": "seconds when retry is indicated"},
+			"comment_body":  "plain text in JSON; clients render it as escaped text, never executable HTML",
+			"attribution":   []string{"author_id", "author_name", "author_kind", "identity_status", "submission_channel"},
+			"channel":       "server-derived from the matched write route; web does not prove a browser or human identity",
+			"context":       "selection metadata only; full artifact source and generated contribution spans are omitted",
+		},
+		"cors": map[string]any{
+			"public_methods":             []string{"GET", "POST"},
+			"public_request_headers":     []string{"Content-Type"},
+			"management_methods":         map[string]string{"resolve_reopen": "PATCH", "delete_comment": "POST"},
+			"management_request_headers": []string{"Authorization", "Content-Type"},
+			"exposed_response_headers":   []string{"ETag", "X-AI-Drop-Feedback-Version", "Retry-After"},
+			"origin":                     "configured exact origin or actual same-origin loopback; absent Origin is allowed for direct JSON agents",
+			"rejected":                   []string{"null", "duplicate", "malformed", "foreign"},
+			"credentials":                false,
+		},
+		"errors": map[string]any{
+			"400 invalid_feedback_path":           "thread or comment path ID is not 32 lowercase hexadecimal characters",
+			"400 invalid_feedback":                "malformed, duplicate, null, unknown or invalid JSON fields or anchor",
+			"400 invalid_slug":                    "project or artifact path is invalid",
+			"400 invalid_query":                   "unknown, duplicate, blank, malformed, unsupported or out-of-range query parameter",
+			"400 invalid_cursor":                  "malformed cursor or cursor bound to another view/filter/thread/limit",
+			"403 invalid_origin":                  "Origin is null, duplicate, malformed or not allowed",
+			"403 invalid_preflight":               "CORS preflight requests an unsupported method or header",
+			"401 unauthorized":                    "management moderation requires the existing bearer token",
+			"405 method_not_allowed":              "method is not supported on this operation",
+			"400 invalid_body":                    "request body could not be read before the response deadline",
+			"404 feedback_unavailable":            "artifact, retained revision, thread or comment is unavailable",
+			"409 idempotency_conflict":            "operation_id is bound to another intent",
+			"409 stale_version":                   "expected_version does not match the thread version",
+			"409 state_conflict":                  "thread already has the requested state",
+			"409 stale_cursor":                    "snapshot changed or artifact identity was recreated; restart pagination",
+			"413 payload_too_large":               "raw JSON exceeds 8192 bytes",
+			"413 anchor_too_large":                "raw anchor value exceeds 2048 bytes",
+			"415 unsupported_media_type":          "writes require exactly one application/json Content-Type with optional UTF-8 charset",
+			"415 unsupported_content_encoding":    "writes allow absent Content-Encoding or identity only",
+			"422 stored_projection_unavailable":   "trusted stored projection validation is not installed or available; this build has the AID-26.15 adapter",
+			"429 feedback_overloaded":             "four active operations and eight queued; Retry-After is 2 seconds",
+			"500 internal_error":                  "unexpected feedback operation failure",
+			"503 feedback_storage_unavailable":    "revision storage is unavailable",
+			"503 feedback_validation_busy":        "stored projection validation is busy; retry the same intent",
+			"503 feedback_validation_unavailable": "retained source validation is unavailable",
+			"503 feedback_timeout":                "response budget expired before storage work began; retrying the same operation ID is determinate",
+			"503 feedback_outcome_uncertain":      "write began but outlived the response budget; retry the identical intent with the same operation_id",
+		},
+		"abuse_and_operations": []string{
+			"Anonymous access permits spam, impersonation and disk growth; Origin and CORS are not authentication and do not stop direct agents.",
+			"No source-IP limiter is applied because no trusted-proxy policy exists. Monitor host exposure, retained feedback volume, disk capacity and backups; use management moderation or explicit artifact deletion.",
+			"/mcp remains bearer-authenticated. Publication, update, deletion and moderation remain management-authenticated.",
+		},
+	}
+}
+
+func feedbackAnchorDefinitions(id, sha, quote map[string]any) map[string]any {
+	object := func(required []string, properties map[string]any) map[string]any {
+		return map[string]any{"type": "object", "required": required, "properties": properties, "additionalProperties": false}
+	}
+	origin := object([]string{"artifact_id", "revision_id", "source_sha256"}, map[string]any{
+		"artifact_id": id, "revision_id": id, "source_sha256": sha,
+	})
+	return map[string]any{
+		"revision_only_anchor": object([]string{"type"}, map[string]any{"type": map[string]any{"const": "revision_only"}}),
+		"live_hint_anchor": object([]string{"type", "live_hint"}, map[string]any{
+			"type": map[string]any{"const": "live_hint"},
+			"live_hint": object([]string{"quote"}, map[string]any{
+				"quote":    quote,
+				"path":     map[string]any{"type": "string", "maxLength": feedbackAnchorLimit},
+				"dom_hint": map[string]any{"type": "string", "maxLength": feedbackAnchorLimit},
+			}),
+		}),
+		"stored_projection_anchor": object([]string{"type", "stored_projection"}, map[string]any{
+			"type": map[string]any{"const": "stored_projection"},
+			"stored_projection": object([]string{"file_path", "file_sha256", "mapping_version", "units", "start", "end", "quote"}, map[string]any{
+				"file_path": map[string]any{"type": "string", "maxLength": feedbackAnchorLimit}, "file_sha256": sha,
+				"mapping_version": map[string]any{"const": htmlprojection.Version}, "units": map[string]any{"const": htmlprojection.Units},
+				"start": map[string]any{"type": "integer", "minimum": 0}, "end": map[string]any{"type": "integer", "minimum": 1}, "quote": quote,
+			}),
+		}),
+		"markdown_source_anchor": object([]string{"type", "markdown_source"}, map[string]any{
+			"type": map[string]any{"const": "markdown_source"},
+			"markdown_source": object([]string{"version", "origin", "start_byte", "end_byte", "quote"}, map[string]any{
+				"version": map[string]any{"const": mdview.SourceVersion}, "origin": origin,
+				"start_byte": map[string]any{"type": "integer", "minimum": 0}, "end_byte": map[string]any{"type": "integer", "minimum": 1}, "quote": quote,
+			}),
+		}),
+		"markdown_rendered_anchor": object([]string{"type", "markdown_rendered"}, map[string]any{
+			"type": map[string]any{"const": "markdown_rendered"},
+			"markdown_rendered": object([]string{"version", "origin", "block", "start_utf16", "end_utf16", "quote"}, map[string]any{
+				"version": map[string]any{"const": mdview.RenderedVersion}, "origin": origin,
+				"block": map[string]any{"type": "integer", "minimum": 1}, "start_utf16": map[string]any{"type": "integer", "minimum": 0},
+				"end_utf16": map[string]any{"type": "integer", "minimum": 1}, "quote": quote,
+			}),
+		}),
+	}
+}
