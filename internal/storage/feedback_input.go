@@ -80,7 +80,51 @@ func (input *CreateFeedbackInput) UnmarshalJSON(body []byte) error {
 	if err := decodeFeedbackInput(body, &decoded); err != nil {
 		return err
 	}
+	if err := requireFeedbackAnchorCoordinate(body, decoded.Anchor.Type); err != nil {
+		return err
+	}
 	*input = CreateFeedbackInput(decoded)
+	return nil
+}
+
+func requireFeedbackAnchorCoordinate(body []byte, anchorType FeedbackAnchorType) error {
+	var request struct {
+		Anchor json.RawMessage `json:"anchor"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return fmt.Errorf("%w: malformed anchor", ErrInvalidFeedback)
+	}
+	coordinate := ""
+	switch anchorType {
+	case FeedbackMarkdownSource:
+		coordinate = "start_byte"
+	case FeedbackMarkdownRendered:
+		coordinate = "start_utf16"
+	case FeedbackStoredProjection:
+		coordinate = "start"
+	default:
+		return nil
+	}
+	var anchor struct {
+		MarkdownSource   map[string]json.RawMessage `json:"markdown_source"`
+		MarkdownRendered map[string]json.RawMessage `json:"markdown_rendered"`
+		StoredProjection map[string]json.RawMessage `json:"stored_projection"`
+	}
+	if err := json.Unmarshal(request.Anchor, &anchor); err != nil {
+		return fmt.Errorf("%w: malformed anchor", ErrInvalidFeedback)
+	}
+	var fields map[string]json.RawMessage
+	switch anchorType {
+	case FeedbackMarkdownSource:
+		fields = anchor.MarkdownSource
+	case FeedbackMarkdownRendered:
+		fields = anchor.MarkdownRendered
+	case FeedbackStoredProjection:
+		fields = anchor.StoredProjection
+	}
+	if _, ok := fields[coordinate]; !ok {
+		return fmt.Errorf("%w: anchor requires %s", ErrInvalidFeedback, coordinate)
+	}
 	return nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ const (
 	feedbackQueueLimit   = 8
 	feedbackQueueWait    = 2 * time.Second
 	feedbackRetryAfter   = "2"
+	feedbackCursorV2Size = 68
 )
 
 var feedbackBudget = 5 * time.Second
@@ -130,8 +132,8 @@ type feedbackRequestState struct {
 	lease    *feedbackLease
 }
 
-func feedbackState(r *http.Request) (feedbackRequestState, bool) {
-	state, ok := r.Context().Value(feedbackRequestKey{}).(feedbackRequestState)
+func feedbackState(r *http.Request) (*feedbackRequestState, bool) {
+	state, ok := r.Context().Value(feedbackRequestKey{}).(*feedbackRequestState)
 	return state, ok
 }
 
@@ -142,7 +144,7 @@ func (s *server) registerFeedbackRoutes(mux *http.ServeMux) {
 			headers: headers, headerSet: tokenSet(strings.Split(strings.ToLower(headers), ", ")...),
 			expose: "ETag, X-AI-Drop-Feedback-Version, Retry-After",
 		}
-		mux.Handle(path, s.feedbackCORS(s.feedbackAdmission(handler), policy))
+		mux.Handle(path, s.feedbackResponseBudget(s.feedbackCORS(s.feedbackAdmission(handler), policy)))
 	}
 
 	register(feedbackRESTBase+"/schema", http.MethodGet, "Content-Type", s.feedbackSchema)
@@ -167,8 +169,33 @@ func (s *server) registerFeedbackRoutes(mux *http.ServeMux) {
 	}
 	threadPath := feedbackManagementBase
 	deletePath := threadPath + "/comments/{comment}/delete"
-	mux.Handle(threadPath, s.feedbackCORS(s.authenticate(s.feedbackAdmission(http.HandlerFunc(s.feedbackModerateThread))), threadPolicy))
-	mux.Handle(deletePath, s.feedbackCORS(s.authenticate(s.feedbackAdmission(http.HandlerFunc(s.feedbackDeleteComment))), commentPolicy))
+	mux.Handle(threadPath, s.feedbackResponseBudget(s.feedbackCORS(s.authenticate(s.feedbackAdmission(http.HandlerFunc(s.feedbackModerateThread))), threadPolicy)))
+	mux.Handle(deletePath, s.feedbackResponseBudget(s.feedbackCORS(s.authenticate(s.feedbackAdmission(http.HandlerFunc(s.feedbackDeleteComment))), commentPolicy)))
+}
+
+const feedbackResponseReserve = 100 * time.Millisecond
+
+func (s *server) feedbackResponseBudget(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		responseDeadline := start.Add(feedbackBudget)
+		reserve := min(feedbackResponseReserve, feedbackBudget/4)
+		workDeadline := responseDeadline.Add(-reserve)
+		state := &feedbackRequestState{deadline: workDeadline}
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(workDeadline)
+		_ = controller.SetWriteDeadline(responseDeadline)
+		r = r.WithContext(context.WithValue(r.Context(), feedbackRequestKey{}, state))
+		defer func() {
+			// Flush before net/http performs its HTTP/1 request-body cleanup so early
+			// errors do not wait for an unread body to arrive.
+			_ = controller.Flush()
+			if state.lease != nil {
+				state.lease.done()
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *server) feedbackCORS(next http.Handler, policy corsPolicy) http.Handler {
@@ -195,8 +222,9 @@ func (s *server) feedbackCORS(next http.Handler, policy corsPolicy) http.Handler
 			w.Header().Set("Access-Control-Expose-Headers", policy.expose)
 		}
 
-		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
-			if len(origins) == 0 || !allowedCORSMethod(r.Header.Get("Access-Control-Request-Method"), policy.methodSet) ||
+		requestedMethods := r.Header.Values("Access-Control-Request-Method")
+		if r.Method == http.MethodOptions && len(requestedMethods) > 0 {
+			if len(origins) == 0 || len(requestedMethods) != 1 || !allowedCORSMethod(requestedMethods[0], policy.methodSet) ||
 				!allowedCORSHeaders(r.Header.Values("Access-Control-Request-Headers"), policy.headerSet) {
 				writeError(w, http.StatusForbidden, "invalid_preflight", "CORS preflight requested an unsupported method or header")
 				return
@@ -213,20 +241,18 @@ func (s *server) feedbackCORS(next http.Handler, policy corsPolicy) http.Handler
 
 func (s *server) feedbackAdmission(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		deadline := start.Add(feedbackBudget)
-		release, ok := processFeedbackGate.acquire(deadline)
+		state, ok := feedbackState(r)
+		if !ok {
+			writeError(w, http.StatusInternalServerError, "internal_error", "feedback response budget is missing")
+			return
+		}
+		release, ok := processFeedbackGate.acquire(state.deadline)
 		if !ok {
 			w.Header().Set("Retry-After", feedbackRetryAfter)
 			writeError(w, http.StatusTooManyRequests, "feedback_overloaded", "feedback capacity is busy; retry after the indicated delay")
 			return
 		}
-		lease := newFeedbackLease(release)
-		defer lease.done()
-
-		_ = http.NewResponseController(w).SetReadDeadline(deadline)
-		state := feedbackRequestState{deadline: deadline, lease: lease}
-		r = r.WithContext(context.WithValue(r.Context(), feedbackRequestKey{}, state))
+		state.lease = newFeedbackLease(release)
 		next.ServeHTTP(w, r)
 	})
 }
@@ -375,6 +401,8 @@ func writeFeedbackError(w http.ResponseWriter, err error, operationID string) {
 	case errors.Is(err, storage.ErrHTMLBusy):
 		w.Header().Set("Retry-After", feedbackRetryAfter)
 		writeError(w, http.StatusServiceUnavailable, "feedback_validation_busy", "stored projection validation is busy; retry the same intent")
+	case errors.Is(err, storage.ErrHTMLMetadataLimit):
+		writeError(w, http.StatusServiceUnavailable, "feedback_validation_unavailable", "retained revision metadata exceeds stored projection validation limits")
 	case errors.Is(err, storage.ErrHTMLUnavailable):
 		writeError(w, http.StatusServiceUnavailable, "feedback_validation_unavailable", "retained source validation is unavailable")
 	default:
@@ -818,6 +846,11 @@ func parseFeedbackQuery(r *http.Request, paginated bool) (feedbackQuery, error) 
 		}
 		return query, nil
 	}
+	for _, component := range strings.Split(r.URL.RawQuery, "&") {
+		if component == "" {
+			return query, feedbackError(http.StatusBadRequest, "invalid_query", "query must not contain empty components")
+		}
+	}
 	values, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return query, feedbackError(http.StatusBadRequest, "invalid_query", "query encoding is malformed")
@@ -976,6 +1009,9 @@ func (s *server) feedbackThreads(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return feedbackReadOutput{}, err
 		}
+		if err := validateFeedbackCursorSnapshot(cursor, state.identity.ArtifactID, state.view.Version()); err != nil {
+			return feedbackReadOutput{}, err
+		}
 		if query.revisionID != "" && !state.view.HasRevision(query.revisionID) {
 			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "retained revision is unavailable")
 		}
@@ -1101,6 +1137,9 @@ func (s *server) feedbackComments(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return feedbackReadOutput{}, err
 		}
+		if err := validateFeedbackCursorSnapshot(cursor, state.identity.ArtifactID, state.view.Version()); err != nil {
+			return feedbackReadOutput{}, err
+		}
 		thread, found := state.view.Thread(threadID)
 		if !found || (query.revisionID != "" && query.revisionID != thread.RevisionID) {
 			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "thread or retained revision is unavailable")
@@ -1167,6 +1206,9 @@ func (s *server) feedbackEvents(w http.ResponseWriter, r *http.Request) {
 	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
 		state, err := s.loadFeedbackReadState(project, artifact)
 		if err != nil {
+			return feedbackReadOutput{}, err
+		}
+		if err := validateFeedbackCursorSnapshot(cursor, state.identity.ArtifactID, state.view.Version()); err != nil {
 			return feedbackReadOutput{}, err
 		}
 		thread, found := state.view.Thread(threadID)
@@ -1348,10 +1390,38 @@ type feedbackCursor struct {
 }
 
 func encodeFeedbackCursor(cursor feedbackCursor) (string, error) {
-	body, err := json.Marshal(cursor)
-	if err != nil {
+	cursor.CursorVersion = 2
+	if !validFeedbackCursor(cursor) {
+		return "", feedbackError(http.StatusInternalServerError, "invalid_feedback_cursor", "feedback cursor fields are invalid")
+	}
+	body := make([]byte, feedbackCursorV2Size)
+	body[0] = 2
+	switch cursor.View {
+	case "threads":
+		body[1] = 1
+	case "comments":
+		body[1] = 2
+	case "events":
+		body[1] = 3
+	}
+	if _, err := hex.Decode(body[2:18], []byte(cursor.ArtifactID)); err != nil {
 		return "", err
 	}
+	if cursor.RevisionID != "" {
+		body[18] |= 1
+		if _, err := hex.Decode(body[19:35], []byte(cursor.RevisionID)); err != nil {
+			return "", err
+		}
+	}
+	if cursor.ThreadID != "" {
+		body[18] |= 2
+		if _, err := hex.Decode(body[35:51], []byte(cursor.ThreadID)); err != nil {
+			return "", err
+		}
+	}
+	body[51] = byte(cursor.Limit)
+	binary.BigEndian.PutUint64(body[52:60], cursor.SnapshotVersion)
+	binary.BigEndian.PutUint64(body[60:68], cursor.LastSequence)
 	encoded := base64.RawURLEncoding.EncodeToString(body)
 	if len(encoded) > feedbackCursorLimit {
 		return "", feedbackError(http.StatusInternalServerError, "feedback_cursor_too_large", "feedback cursor exceeds its published bound")
@@ -1370,6 +1440,16 @@ func decodeFeedbackCursor(value string) (*feedbackCursor, error) {
 	if err != nil || base64.RawURLEncoding.EncodeToString(body) != value {
 		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor is not canonical unpadded base64url")
 	}
+	if len(body) > 0 && body[0] == 2 {
+		return decodeFeedbackCursorV2(body)
+	}
+	if len(body) == 0 || body[0] != '{' {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor version is unsupported")
+	}
+	return decodeFeedbackCursorV1(body)
+}
+
+func decodeFeedbackCursorV1(body []byte) (*feedbackCursor, error) {
 	var cursor feedbackCursor
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -1382,15 +1462,67 @@ func decodeFeedbackCursor(value string) (*feedbackCursor, error) {
 	if err := validateStrictJSONObject(body); err != nil {
 		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor payload is ambiguous")
 	}
-	if cursor.CursorVersion != 1 || !storage.ValidRevisionID(cursor.ArtifactID) ||
-		(cursor.RevisionID != "" && !storage.ValidRevisionID(cursor.RevisionID)) ||
-		(cursor.ThreadID != "" && !storage.ValidRevisionID(cursor.ThreadID)) ||
-		(cursor.View != "threads" && cursor.View != "comments" && cursor.View != "events") ||
-		cursor.Limit < 1 || cursor.Limit > feedbackPageMax || cursor.SnapshotVersion == 0 ||
-		cursor.LastSequence == 0 || cursor.LastSequence > cursor.SnapshotVersion {
+	if cursor.CursorVersion != 1 || !validFeedbackCursor(cursor) {
 		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor payload does not match the published cursor schema")
 	}
 	return &cursor, nil
+}
+
+func decodeFeedbackCursorV2(body []byte) (*feedbackCursor, error) {
+	invalid := func() (*feedbackCursor, error) {
+		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "compact cursor payload does not match the published schema")
+	}
+	if len(body) != feedbackCursorV2Size || body[0] != 2 || body[18]&^byte(3) != 0 {
+		return invalid()
+	}
+	var cursor feedbackCursor
+	cursor.CursorVersion = 2
+	switch body[1] {
+	case 1:
+		cursor.View = "threads"
+	case 2:
+		cursor.View = "comments"
+	case 3:
+		cursor.View = "events"
+	default:
+		return invalid()
+	}
+	cursor.ArtifactID = hex.EncodeToString(body[2:18])
+	if body[18]&1 != 0 {
+		cursor.RevisionID = hex.EncodeToString(body[19:35])
+	} else if !allZero(body[19:35]) {
+		return invalid()
+	}
+	if body[18]&2 != 0 {
+		cursor.ThreadID = hex.EncodeToString(body[35:51])
+	} else if !allZero(body[35:51]) {
+		return invalid()
+	}
+	cursor.Limit = int(body[51])
+	cursor.SnapshotVersion = binary.BigEndian.Uint64(body[52:60])
+	cursor.LastSequence = binary.BigEndian.Uint64(body[60:68])
+	if !validFeedbackCursor(cursor) {
+		return invalid()
+	}
+	return &cursor, nil
+}
+
+func allZero(value []byte) bool {
+	for _, b := range value {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func validFeedbackCursor(cursor feedbackCursor) bool {
+	return storage.ValidRevisionID(cursor.ArtifactID) &&
+		(cursor.RevisionID == "" || storage.ValidRevisionID(cursor.RevisionID)) &&
+		(cursor.ThreadID == "" || storage.ValidRevisionID(cursor.ThreadID)) &&
+		(cursor.View == "threads" || cursor.View == "comments" || cursor.View == "events") &&
+		cursor.Limit >= 1 && cursor.Limit <= feedbackPageMax && cursor.SnapshotVersion > 0 &&
+		cursor.LastSequence > 0 && cursor.LastSequence <= cursor.SnapshotVersion
 }
 
 func validateStrictJSONObject(body []byte) error {
@@ -1466,14 +1598,21 @@ func walkStrictJSONObject(decoder *json.Decoder) error {
 }
 
 func validateFeedbackCursor(cursor *feedbackCursor, artifactID string, version uint64, viewName, revisionID, threadID string, limit int) error {
+	if err := validateFeedbackCursorSnapshot(cursor, artifactID, version); err != nil {
+		return err
+	}
 	if cursor == nil {
 		return nil
 	}
-	if cursor.ArtifactID != artifactID || cursor.SnapshotVersion != version {
-		return feedbackError(http.StatusConflict, "stale_cursor", "feedback changed or the artifact was recreated; restart from the first page")
-	}
 	if cursor.View != viewName || cursor.RevisionID != revisionID || cursor.ThreadID != threadID || cursor.Limit != limit {
 		return feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor belongs to a different view, filter, thread or limit")
+	}
+	return nil
+}
+
+func validateFeedbackCursorSnapshot(cursor *feedbackCursor, artifactID string, version uint64) error {
+	if cursor != nil && (cursor.ArtifactID != artifactID || cursor.SnapshotVersion != version) {
+		return feedbackError(http.StatusConflict, "stale_cursor", "feedback changed or the artifact was recreated; restart from the first page")
 	}
 	return nil
 }
@@ -1555,7 +1694,7 @@ func buildFeedbackSchema() map[string]any {
 	}
 	queryRevision := map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$"}
 	queryLimit := map[string]any{"type": "string", "pattern": "^(?:[1-9]|[1-9][0-9]|100)$", "default": "50", "description": "canonical decimal count of whole items, 1–100"}
-	queryCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url cursor"}
+	queryCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url cursor; current v2 responses are 91 characters"}
 	return map[string]any{
 		"$schema":        "https://json-schema.org/draft/2020-12/schema",
 		"schema_version": 1,
@@ -1599,11 +1738,18 @@ func buildFeedbackSchema() map[string]any {
 			},
 		},
 		"cursor": map[string]any{
-			"encoding": "unpadded base64url of one strict JSON object",
+			"encoding": "v2 responses are unpadded base64url of a fixed 68-byte tuple (91 characters); inputs also accept previously issued v1 JSON tuples up to 256 characters",
+			"v2_layout": []string{
+				"byte 0: version 2; byte 1: view code (1 threads, 2 comments, 3 events)",
+				"bytes 2-17: artifact ID bytes; byte 18: revision/thread presence flags (bits 0/1)",
+				"bytes 19-34: revision ID bytes or zero; bytes 35-50: thread ID bytes or zero",
+				"byte 51: effective page limit; bytes 52-59: snapshot version uint64 big-endian",
+				"bytes 60-67: last delivered sequence uint64 big-endian",
+			},
 			"tuple": object(
 				[]string{"cursor_version", "view", "artifact_id", "revision_id", "thread_id", "limit", "snapshot_version", "last_sequence"},
 				map[string]any{
-					"cursor_version":   map[string]any{"const": 1},
+					"cursor_version":   map[string]any{"const": 2},
 					"view":             map[string]any{"type": "string", "enum": []string{"threads", "comments", "events"}},
 					"artifact_id":      id,
 					"revision_id":      map[string]any{"oneOf": []any{id, map[string]any{"const": ""}}},
@@ -1674,7 +1820,7 @@ func buildFeedbackSchema() map[string]any {
 			"500 internal_error":                  "unexpected feedback operation failure",
 			"503 feedback_storage_unavailable":    "revision storage is unavailable",
 			"503 feedback_validation_busy":        "stored projection validation is busy; retry the same intent",
-			"503 feedback_validation_unavailable": "retained source validation is unavailable",
+			"503 feedback_validation_unavailable": "retained source validation is unavailable or retained metadata exceeds stored projection validation limits",
 			"503 feedback_timeout":                "response budget expired before storage work began; retrying the same operation ID is determinate",
 			"503 feedback_outcome_uncertain":      "write began but outlived the response budget; retry the identical intent with the same operation_id",
 		},

@@ -1,15 +1,19 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -309,6 +313,116 @@ func TestPublicFeedbackRESTAcrossRetainedRevisions(t *testing.T) {
 	}
 }
 
+func TestFeedbackCompactPaginationAcrossScopedViews(t *testing.T) {
+	handler, _ := newFeedbackTestService(t)
+	r1 := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "paged", "text/markdown", []byte("# Revision one\n"))
+	_ = uploadFeedbackTestArtifact(t, handler, http.MethodPut, "demo", "paged", "text/markdown", []byte("# Revision two\n"))
+	base := "/api/v1/review/projects/demo/artifacts/paged"
+	createThread := func(operation int) storage.FeedbackResult {
+		t.Helper()
+		input := storage.CreateFeedbackInput{
+			FeedbackWrite: storage.FeedbackWrite{ArtifactID: r1.ArtifactID, RevisionID: r1.RevisionID, OperationID: fmt.Sprintf("%032x", operation)},
+			Anchor:        storage.FeedbackAnchor{Type: storage.FeedbackRevisionOnly},
+			Body:          fmt.Sprintf("thread %d", operation),
+		}
+		body, _ := json.Marshal(input)
+		response := feedbackJSONRequest(handler, http.MethodPost, base+"/feedback", body, feedbackWriteHeaders())
+		if response.Code != http.StatusCreated {
+			t.Fatalf("create thread %d = %d, %s", operation, response.Code, response.Body)
+		}
+		return feedbackResultFrom(t, response)
+	}
+	first := createThread(1)
+	_ = createThread(2)
+	replyInput := storage.PublicReplyFeedbackInput{
+		FeedbackWrite: storage.FeedbackWrite{ArtifactID: r1.ArtifactID, RevisionID: r1.RevisionID, OperationID: fmt.Sprintf("%032x", 3)},
+		Body:          "first thread reply",
+	}
+	replyBody, _ := json.Marshal(replyInput)
+	replyPath := base + "/threads/" + first.ThreadID + "/comments"
+	reply := feedbackJSONRequest(handler, http.MethodPost, replyPath, replyBody, feedbackWriteHeaders())
+	if reply.Code != http.StatusCreated {
+		t.Fatalf("create reply = %d, %s", reply.Code, reply.Body)
+	}
+
+	type pageCursor struct {
+		path   string
+		field  string
+		cursor string
+	}
+	pages := []pageCursor{
+		{path: base + "/threads?revision_id=" + r1.RevisionID + "&limit=1", field: "threads"},
+		{path: base + "/threads/" + first.ThreadID + "/comments?revision_id=" + r1.RevisionID + "&limit=1", field: "comments"},
+		{path: base + "/threads/" + first.ThreadID + "/events?revision_id=" + r1.RevisionID + "&limit=1", field: "events"},
+	}
+	for i := range pages {
+		response := feedbackJSONRequest(handler, http.MethodGet, pages[i].path, nil, nil)
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s first page = %d, %s", pages[i].field, response.Code, response.Body)
+		}
+		var envelope struct {
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || len(envelope.NextCursor) != 91 {
+			t.Fatalf("%s compact cursor length=%d, err=%v", pages[i].field, len(envelope.NextCursor), err)
+		}
+		decoded, err := decodeFeedbackCursor(envelope.NextCursor)
+		if err != nil || decoded.CursorVersion != 2 || decoded.ArtifactID != r1.ArtifactID || decoded.RevisionID != r1.RevisionID {
+			t.Fatalf("%s cursor binding = %+v, %v", pages[i].field, decoded, err)
+		}
+		pages[i].cursor = envelope.NextCursor
+		continuedPath := pages[i].path + "&cursor=" + pages[i].cursor
+		continued := feedbackJSONRequest(handler, http.MethodGet, continuedPath, nil, nil)
+		if continued.Code != http.StatusOK {
+			t.Fatalf("%s continuation = %d, %s", pages[i].field, continued.Code, continued.Body)
+		}
+		wrongLimit := strings.Replace(pages[i].path, "limit=1", "limit=2", 1) + "&cursor=" + pages[i].cursor
+		assertFeedbackError(t, feedbackJSONRequest(handler, http.MethodGet, wrongLimit, nil, nil), http.StatusBadRequest, "invalid_cursor")
+	}
+
+	replyInput.FeedbackWrite.OperationID = fmt.Sprintf("%032x", 4)
+	replyInput.Body = "mutation makes the prior snapshot stale"
+	replyBody, _ = json.Marshal(replyInput)
+	if response := feedbackJSONRequest(handler, http.MethodPost, replyPath, replyBody, feedbackWriteHeaders()); response.Code != http.StatusCreated {
+		t.Fatalf("mutating reply = %d, %s", response.Code, response.Body)
+	}
+	for _, page := range pages {
+		assertFeedbackError(t, feedbackJSONRequest(handler, http.MethodGet, page.path+"&cursor="+page.cursor, nil, nil), http.StatusConflict, "stale_cursor")
+	}
+
+	// Capture fresh cursors, then recreate the slug. Scoped routes must report
+	// stale identity before checking the old revision or thread membership.
+	for i := range pages {
+		response := feedbackJSONRequest(handler, http.MethodGet, pages[i].path, nil, nil)
+		var envelope struct {
+			NextCursor string `json:"next_cursor"`
+		}
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &envelope) != nil || envelope.NextCursor == "" {
+			t.Fatalf("%s fresh page before recreation = %d, %s", pages[i].field, response.Code, response.Body)
+		}
+		pages[i].cursor = envelope.NextCursor
+	}
+	delete := httptest.NewRequest(http.MethodDelete, "/api/v1/projects/demo/artifacts/paged", nil)
+	delete.Header.Set("Authorization", "Bearer "+feedbackTestToken)
+	deleteResponse := httptest.NewRecorder()
+	handler.ServeHTTP(deleteResponse, delete)
+	if deleteResponse.Code != http.StatusNoContent {
+		t.Fatalf("delete paged artifact = %d, %s", deleteResponse.Code, deleteResponse.Body)
+	}
+	_ = uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "paged", "text/markdown", []byte("# Replacement\n"))
+	for _, page := range pages {
+		assertFeedbackError(t, feedbackJSONRequest(handler, http.MethodGet, page.path+"&cursor="+page.cursor, nil, nil), http.StatusConflict, "stale_cursor")
+	}
+
+	legacy := feedbackCursor{CursorVersion: 1, View: "threads", ArtifactID: r1.ArtifactID, Limit: 1, SnapshotVersion: 2, LastSequence: 1}
+	legacyBody, _ := json.Marshal(legacy)
+	legacyValue := base64.RawURLEncoding.EncodeToString(legacyBody)
+	decodedLegacy, err := decodeFeedbackCursor(legacyValue)
+	if err != nil || decodedLegacy.CursorVersion != 1 || decodedLegacy.ArtifactID != r1.ArtifactID {
+		t.Fatalf("previously issued v1 cursor = %+v, %v", decodedLegacy, err)
+	}
+}
+
 func TestFeedbackStrictSchemasQueriesAndBounds(t *testing.T) {
 	handler, _ := newFeedbackTestService(t)
 	metadata := uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "notes", "text/markdown", []byte("# Notes\n"))
@@ -318,6 +432,30 @@ func TestFeedbackStrictSchemasQueriesAndBounds(t *testing.T) {
 		Anchor:        storage.FeedbackAnchor{Type: storage.FeedbackRevisionOnly}, Body: "valid",
 	}
 	validBody, _ := json.Marshal(valid)
+	zeroCoordinate := storage.CreateFeedbackInput{
+		FeedbackWrite: storage.FeedbackWrite{ArtifactID: metadata.ArtifactID, RevisionID: metadata.RevisionID, OperationID: strings.Repeat("b", 32)},
+		Anchor: storage.FeedbackAnchor{Type: storage.FeedbackMarkdownSource, MarkdownSource: &mdview.SourceSelection{
+			Version: mdview.SourceVersion,
+			Origin: mdview.Origin{
+				RevisionRef:  mdview.RevisionRef{ArtifactID: metadata.ArtifactID, RevisionID: metadata.RevisionID},
+				SourceSHA256: metadata.SourceSHA256,
+			},
+			ByteRange: mdview.ByteRange{StartByte: 0, EndByte: 1}, Quote: "#",
+		}},
+		Body: "explicit zero coordinate",
+	}
+	zeroBody, err := json.Marshal(zeroCoordinate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingStartBody := []byte(strings.Replace(string(zeroBody), `"start_byte":0,`, "", 1))
+	assertFeedbackError(t, feedbackJSONRequest(handler, http.MethodPost, base+"/feedback", missingStartBody, feedbackWriteHeaders()), http.StatusBadRequest, "invalid_feedback")
+	zeroCoordinate.FeedbackWrite.OperationID = strings.Repeat("c", 32)
+	zeroBody, _ = json.Marshal(zeroCoordinate)
+	zeroResponse := feedbackJSONRequest(handler, http.MethodPost, base+"/feedback", zeroBody, feedbackWriteHeaders())
+	if zeroResponse.Code != http.StatusCreated {
+		t.Fatalf("explicit zero source coordinate = %d, %s", zeroResponse.Code, zeroResponse.Body)
+	}
 
 	tests := []struct {
 		name        string
@@ -373,6 +511,9 @@ func TestFeedbackStrictSchemasQueriesAndBounds(t *testing.T) {
 		{"?revision_id=" + metadata.RevisionID + "&revision_id=" + metadata.RevisionID, "invalid_query"},
 		{"?revision_id=%zz", "invalid_query"},
 		{"?limit=01", "invalid_query"},
+		{"?&limit=1", "invalid_query"},
+		{"?limit=1&", "invalid_query"},
+		{"?limit=1&&cursor=x", "invalid_query"},
 		{"?cursor=", "invalid_cursor"},
 	}
 	for _, test := range queryCases {
@@ -405,6 +546,15 @@ func TestFeedbackStrictSchemasQueriesAndBounds(t *testing.T) {
 		managementMethods["resolve_reopen"] != "PATCH" || managementMethods["delete_comment"] != "POST" ||
 		len(managementHeaders) != 2 || strings.Contains(schemaResponse.Body.String(), feedbackTestToken) {
 		t.Fatalf("published schema misses contract bounds/errors or leaks credentials: %s", schemaResponse.Body)
+	}
+}
+
+func TestFeedbackHTMLMetadataLimitHasStableUnavailableError(t *testing.T) {
+	response := httptest.NewRecorder()
+	writeFeedbackError(response, storage.ErrHTMLMetadataLimit, "")
+	assertFeedbackError(t, response, http.StatusServiceUnavailable, "feedback_validation_unavailable")
+	if !strings.Contains(response.Body.String(), "metadata exceeds") {
+		t.Fatalf("metadata-limit error message = %s", response.Body)
 	}
 }
 
@@ -454,6 +604,13 @@ func TestFeedbackOriginsModerationAndManagementBoundary(t *testing.T) {
 		!headerContainsToken(preflightResponse.Header().Values("Access-Control-Expose-Headers"), "Retry-After") {
 		t.Fatalf("public CORS preflight = %d, headers=%v, %s", preflightResponse.Code, preflightResponse.Header(), preflightResponse.Body)
 	}
+	duplicateMethod := httptest.NewRequest(http.MethodOptions, "http://service"+base+"/feedback", nil)
+	duplicateMethod.Header.Set("Origin", "https://review.example")
+	duplicateMethod.Header.Add("Access-Control-Request-Method", http.MethodGet)
+	duplicateMethod.Header.Add("Access-Control-Request-Method", http.MethodPost)
+	duplicateMethodResponse := httptest.NewRecorder()
+	handler.ServeHTTP(duplicateMethodResponse, duplicateMethod)
+	assertFeedbackError(t, duplicateMethodResponse, http.StatusForbidden, "invalid_preflight")
 	form := feedbackJSONRequest(handler, http.MethodPost, base+"/feedback", []byte("body=hi"), map[string]string{
 		"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://review.example",
 	})
@@ -723,7 +880,7 @@ func TestFeedbackAdmissionBoundsAndUncertainTimeout(t *testing.T) {
 	unblock := make(chan struct{})
 	lease := newFeedbackLease(func() { close(releaseCount) })
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
-	state := feedbackRequestState{deadline: time.Now().Add(30 * time.Millisecond), lease: lease}
+	state := &feedbackRequestState{deadline: time.Now().Add(30 * time.Millisecond), lease: lease}
 	r = r.WithContext(context.WithValue(r.Context(), feedbackRequestKey{}, state))
 	response := httptest.NewRecorder()
 	_, _, completed := runFeedbackWork(response, r, strings.Repeat("a", 32), true, func() (string, error) {
@@ -797,6 +954,170 @@ func TestFeedbackSlowBodyHonorsServerReadDeadline(t *testing.T) {
 	}
 }
 
+func TestFeedbackEarlyRejectionFlushesBeforeUnreadHTTPBody(t *testing.T) {
+	handler, _ := newFeedbackTestService(t, "https://review.example")
+	_ = uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "early", "text/markdown", []byte("# Early\n"))
+	oldBudget := feedbackBudget
+	feedbackBudget = 500 * time.Millisecond
+	t.Cleanup(func() { feedbackBudget = oldBudget })
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	started := time.Now()
+	partialRequest := "PATCH /api/v1/projects/demo/artifacts/early/feedback/threads/" + strings.Repeat("a", 32) + " HTTP/1.1\r\n" +
+		"Host: service\r\nOrigin: https://review.example\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n" +
+		`{"artifact_id":"`
+	if _, err := io.WriteString(conn, partialRequest); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(feedbackBudget / 2)); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPatch})
+	if err != nil {
+		t.Fatalf("early authentication response was not flushed before the body deadline: %v", err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if response.StatusCode != http.StatusUnauthorized || !bytes.Contains(body, []byte("unauthorized")) {
+		t.Fatalf("early auth response = %d, %s", response.StatusCode, body)
+	}
+	if elapsed := time.Since(started); elapsed >= feedbackBudget/2 {
+		t.Fatalf("early rejection waited %s for the unread HTTP body", elapsed)
+	}
+}
+
+type feedbackDeadlineListener struct{ net.Listener }
+
+func (l feedbackDeadlineListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &feedbackDeadlineConn{Conn: conn}, nil
+}
+
+type feedbackDeadlineConn struct {
+	net.Conn
+	mu            sync.Mutex
+	writeDeadline time.Time
+}
+
+func (c *feedbackDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = deadline
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *feedbackDeadlineConn) Write([]byte) (int, error) {
+	c.mu.Lock()
+	deadline := c.writeDeadline
+	c.mu.Unlock()
+	if deadline.IsZero() {
+		return 0, errors.New("feedback response write did not set a deadline")
+	}
+	wait := time.Until(deadline)
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		<-timer.C
+	}
+	return 0, context.DeadlineExceeded
+}
+
+func TestFeedbackHTTPResponseWriteDeadline(t *testing.T) {
+	handler, _ := newFeedbackTestService(t)
+	_ = uploadFeedbackTestArtifact(t, handler, http.MethodPost, "demo", "write-bound", "text/markdown", []byte("# Write\n"))
+	oldBudget := feedbackBudget
+	feedbackBudget = 250 * time.Millisecond
+	t.Cleanup(func() { feedbackBudget = oldBudget })
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(feedbackDeadlineListener{Listener: listener}) }()
+	t.Cleanup(func() {
+		_ = server.Close()
+		_ = listener.Close()
+	})
+	client := &http.Client{Timeout: 2 * time.Second}
+	started := time.Now()
+	_, err = client.Get("http://" + listener.Addr().String() + "/api/v1/review/projects/demo/artifacts/write-bound/summary")
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("stalled response write unexpectedly completed")
+	}
+	if elapsed >= time.Second || elapsed < feedbackBudget/2 {
+		t.Fatalf("stalled response ended after %s with %v; want the route write deadline near %s", elapsed, err, feedbackBudget)
+	}
+}
+
+func TestFeedbackUncertainHTTPWriteReturnsOperationIDWithinBudget(t *testing.T) {
+	oldBudget := feedbackBudget
+	feedbackBudget = 300 * time.Millisecond
+	t.Cleanup(func() { feedbackBudget = oldBudget })
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseWorker) }) }
+	t.Cleanup(release)
+	operationID := strings.Repeat("d", 32)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _, completed := runFeedbackWork(w, r, operationID, true, func() (struct{}, error) {
+			close(workerStarted)
+			<-releaseWorker
+			return struct{}{}, nil
+		})
+		if completed {
+			writeJSON(w, http.StatusOK, map[string]string{"result": "completed"})
+		}
+	})
+	service := &server{}
+	handler := service.feedbackResponseBudget(service.feedbackAdmission(next))
+	listener := httptest.NewServer(handler)
+	t.Cleanup(listener.Close)
+	requestDone := make(chan struct {
+		response *http.Response
+		err      error
+	}, 1)
+	started := time.Now()
+	go func() {
+		response, err := listener.Client().Get(listener.URL)
+		requestDone <- struct {
+			response *http.Response
+			err      error
+		}{response, err}
+	}()
+	select {
+	case <-workerStarted:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("storage worker did not start before its response deadline")
+	}
+	select {
+	case outcome := <-requestDone:
+		if outcome.err != nil {
+			t.Fatal(outcome.err)
+		}
+		defer outcome.response.Body.Close()
+		body, _ := io.ReadAll(outcome.response.Body)
+		if outcome.response.StatusCode != http.StatusServiceUnavailable || !bytes.Contains(body, []byte("feedback_outcome_uncertain")) || !bytes.Contains(body, []byte(operationID)) {
+			t.Fatalf("uncertain response = %d, %s", outcome.response.StatusCode, body)
+		}
+		if elapsed := time.Since(started); elapsed >= feedbackBudget+100*time.Millisecond {
+			t.Fatalf("uncertain response missed total budget: %s", elapsed)
+		}
+		release()
+	case <-time.After(time.Second):
+		t.Fatal("uncertain write response did not settle within the route deadline")
+	}
+}
+
 func assertFeedbackError(t *testing.T, response *httptest.ResponseRecorder, status int, code string) {
 	t.Helper()
 	var value map[string]any
@@ -860,7 +1181,7 @@ func TestFeedbackGateReturnsRetryAfterAtCapacity(t *testing.T) {
 func TestFeedbackPreStorageTimeoutIsDeterminate(t *testing.T) {
 	lease := newFeedbackLease(func() {})
 	r := httptest.NewRequest(http.MethodPost, "/", nil)
-	r = r.WithContext(context.WithValue(r.Context(), feedbackRequestKey{}, feedbackRequestState{
+	r = r.WithContext(context.WithValue(r.Context(), feedbackRequestKey{}, &feedbackRequestState{
 		deadline: time.Now().Add(-time.Millisecond), lease: lease,
 	}))
 	called := false

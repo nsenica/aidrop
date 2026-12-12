@@ -27,10 +27,11 @@ const (
 )
 
 var (
-	ErrHTMLBusy        = errors.New("retained HTML work is busy; retry")
-	ErrHTMLUnavailable = errors.New("retained HTML source unavailable")
-	ErrHTMLRange       = errors.New("invalid retained HTML source range")
-	htmlWorkSlots      = make(chan struct{}, maxHTMLWork)
+	ErrHTMLBusy          = errors.New("retained HTML work is busy; retry")
+	ErrHTMLMetadataLimit = errors.New("retained HTML metadata exceeds projection limits")
+	ErrHTMLUnavailable   = errors.New("retained HTML source unavailable")
+	ErrHTMLRange         = errors.New("invalid retained HTML source range")
+	htmlWorkSlots        = make(chan struct{}, maxHTMLWork)
 )
 
 // HTMLRevision identifies a committed artifact and revision independently of latest.
@@ -136,10 +137,34 @@ func (r *Repository) validateFeedbackHTMLSelectionLocked(ctx context.Context, re
 			cancel()
 			<-htmlWorkSlots
 		},
-		record: record,
-		dir:    r.payloadDir(ref.Project, ref.Artifact, ref.RevisionID),
+		dir: r.payloadDir(ref.Project, ref.Artifact, ref.RevisionID),
 	}
 	defer work.close()
+	boundedRecord, err := r.readRevisionRecordWith(ref.Project, ref.Artifact, ref.RevisionID, func(path string) ([]byte, error) {
+		limit := int64(maxHTMLIndexBytes)
+		switch filepath.Base(path) {
+		case revisionHeadName:
+			limit = maxHTMLHeadBytes
+		case revisionManifestName:
+			limit = maxHTMLManifestBytes
+		}
+		body, err := readHTMLMetadata(bounded, path, limit)
+		if errors.Is(err, htmlprojection.ErrLimit) {
+			return nil, ErrHTMLMetadataLimit
+		}
+		return body, err
+	})
+	if err != nil {
+		return htmlprojection.VerifiedSelection{}, err
+	}
+	if len(boundedRecord.revision.Files) > maxHTMLManifestFiles {
+		return htmlprojection.VerifiedSelection{}, ErrHTMLMetadataLimit
+	}
+	if boundedRecord.ArtifactID != record.ArtifactID || boundedRecord.RevisionID != record.RevisionID ||
+		boundedRecord.Metadata != record.Metadata || boundedRecord.PayloadID != record.PayloadID {
+		return htmlprojection.VerifiedSelection{}, ErrCorrupt
+	}
+	work.record = boundedRecord
 	return r.validateHTMLSelectionWork(work, selection)
 }
 

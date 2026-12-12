@@ -149,6 +149,8 @@ func (r *Repository) validateFeedbackAnchor(ref FeedbackArtifact, record metadat
 			})
 			if err != nil {
 				switch {
+				case errors.Is(err, ErrHTMLMetadataLimit):
+					return FeedbackContext{}, ErrHTMLMetadataLimit
 				case errors.Is(err, htmlprojection.ErrSelection), errors.Is(err, htmlprojection.ErrUnsupported),
 					errors.Is(err, htmlprojection.ErrLimit), errors.Is(err, htmlprojection.ErrMalformed),
 					errors.Is(err, htmlprojection.ErrEncoding),

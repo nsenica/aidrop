@@ -107,10 +107,13 @@ most 1,024 bytes.
 
 Pages follow ascending create/comment/event sequence, keep whole items, and
 are capped at 65,536 serialized JSON bytes. A response includes `next_cursor`
-when another item remains. The cursor binds the view, artifact identity,
-revision filter, thread, effective limit, snapshot version and last delivered
-sequence. If feedback changes or the artifact is deleted and recreated, the
-cursor returns `409 stale_cursor`; restart at the first page.
+when another item remains. New cursors use a compact version 2 fixed-width
+tuple encoded as unpadded base64url (68 bytes, 91 characters). It binds the
+view, artifact identity, revision filter, thread, effective limit, snapshot
+version and last delivered sequence. Inputs also accept previously issued
+version 1 JSON cursors up to 256 characters. If feedback changes or the
+artifact is deleted and recreated, the cursor returns `409 stale_cursor`;
+restart at the first page.
 
 Feedback responses use `Cache-Control: no-store`. Reads include a strong,
 representation-specific `ETag` and decimal
@@ -158,7 +161,7 @@ not cap accumulated feedback or disk use.
 | `429 feedback_overloaded` | Process-wide capacity is full; wait `Retry-After`. |
 | `500 internal_error` | Unexpected feedback operation failure. |
 | `503 feedback_timeout`, `feedback_outcome_uncertain` | Response budget expired; preserve the operation ID and retry only as described above. |
-| `503 feedback_storage_unavailable`, `feedback_validation_busy`, `feedback_validation_unavailable` | Storage or retained-source validation cannot currently complete. |
+| `503 feedback_storage_unavailable`, `feedback_validation_busy`, `feedback_validation_unavailable` | Storage or retained-source validation cannot currently complete; retained metadata above the AID-26.15 adapter limits is explicitly unavailable. |
 
 ## Operations and monitoring
 

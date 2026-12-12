@@ -233,6 +233,29 @@ func TestFeedbackAuthorAndStrictInputs(t *testing.T) {
 			t.Fatalf("accepted spoofed input %s: %v", item.payload, err)
 		}
 	}
+	for _, item := range []struct {
+		name       string
+		anchorType string
+		selection  string
+		coordinate string
+	}{
+		{"markdown source", "markdown_source", "markdown_source", "start_byte"},
+		{"markdown rendered", "markdown_rendered", "markdown_rendered", "start_utf16"},
+		{"stored projection", "stored_projection", "stored_projection", "start"},
+	} {
+		t.Run(item.name+" required zero coordinate", func(t *testing.T) {
+			without := `{"anchor":{"type":"` + item.anchorType + `","` + item.selection + `":{}}}`
+			var missing CreateFeedbackInput
+			if err := json.Unmarshal([]byte(without), &missing); !errors.Is(err, ErrInvalidFeedback) {
+				t.Fatalf("missing required %s accepted: %v", item.coordinate, err)
+			}
+			withZero := `{"anchor":{"type":"` + item.anchorType + `","` + item.selection + `":{"` + item.coordinate + `":0}}}`
+			var explicitZero CreateFeedbackInput
+			if err := json.Unmarshal([]byte(withZero), &explicitZero); err != nil {
+				t.Fatalf("explicit zero %s rejected: %v", item.coordinate, err)
+			}
+		})
+	}
 	requireFeedbackView(t, r, revision, 1)
 }
 
@@ -359,6 +382,62 @@ func TestFeedbackStoredProjectionReportsRetainedDigestMismatchAsUnavailable(t *t
 		t.Fatalf("retained digest mismatch error = %v", err)
 	}
 	closeTestV2(t, r)
+}
+
+func TestFeedbackStoredProjectionHonorsRetainedMetadataCaps(t *testing.T) {
+	r, _ := newHTMLRepository(t)
+	ref := createHTMLSite(t, r, map[string][]byte{"index.html": []byte("<p>retained selection</p>")})
+	projection, err := r.LoadHTMLProjection(t.Context(), ref, "index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := revisionIndex{ArtifactID: ref.ArtifactID}
+	for next := 1; len(index.IDs) < 32_000; next++ {
+		id := fmt.Sprintf("%032x", next)
+		if id != ref.RevisionID {
+			index.IDs = append(index.IDs, id)
+		}
+	}
+	index.IDs = append(index.IDs, ref.RevisionID)
+	indexPath := filepath.Join(r.projectsDir, ref.Project, ref.Artifact, revisionIndexesDir, ref.RevisionID+".json")
+	indexBody, err := json.Marshal(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(indexBody) <= maxHTMLIndexBytes {
+		t.Fatalf("retained index fixture is %d bytes; want more than %d", len(indexBody), maxHTMLIndexBytes)
+	}
+	if err := os.WriteFile(indexPath, indexBody, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	headPath := filepath.Join(r.projectsDir, ref.Project, ref.Artifact, revisionHeadName)
+	head, err := r.readRevisionHead(ref.Project, ref.Artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head.IndexSHA256 = sha256Hex(indexBody)
+	headBody, err := json.Marshal(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(headPath, headBody, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.GetRevision(ref.Project, ref.Artifact, ref.RevisionID); err != nil {
+		t.Fatalf("ordinary pinned revision read rejected retained index: %v", err)
+	}
+	input := CreateFeedbackInput{
+		FeedbackWrite: FeedbackWrite{ArtifactID: ref.ArtifactID, RevisionID: ref.RevisionID, OperationID: fmt.Sprintf("%032x", 77)},
+		Anchor: FeedbackAnchor{Type: FeedbackStoredProjection, StoredProjection: &FeedbackStoredSelection{
+			FilePath: projection.Path, FileSHA256: projection.SHA256,
+			MappingVersion: projection.Version, Units: projection.Units,
+			Start: 0, End: 8, Quote: "retained",
+		}},
+		Body: "must respect projection metadata bound",
+	}
+	if _, err := r.RESTFeedback().Create(ref.Project, ref.Artifact, input); !errors.Is(err, ErrHTMLMetadataLimit) {
+		t.Fatalf("stored projection above adapter metadata cap = %v, want explicit metadata-limit error", err)
+	}
 }
 
 func TestFeedbackConcurrentReplyStateAndModeration(t *testing.T) {
