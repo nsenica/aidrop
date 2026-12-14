@@ -102,6 +102,108 @@ async function draftPresentation(page) {
   };
 }
 
+async function postFeedback(request, artifact, revision, artifactId, sequence, body, threadId = '') {
+  const base = `/api/v1/review/projects/${project}/artifacts/${artifact}`;
+  const payload = {
+    artifact_id: artifactId, revision_id: revision,
+    operation_id: sequence.toString(16).padStart(32, '0'), body,
+  };
+  if (!threadId) payload.anchor = { type: 'revision_only' };
+  const url = threadId ? `${base}/threads/${threadId}/comments` : `${base}/feedback`;
+  const response = await request.post(url, { data: payload });
+  expect(response.status()).toBe(201);
+  return response.json();
+}
+
+async function selectStoredText(page, start, end) {
+  await page.locator('#projection-selection').evaluate((element, offsets) => {
+    const range = document.createRange();
+    range.setStart(element.firstChild, offsets.start);
+    range.setEnd(element.firstChild, offsets.end);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+  }, { start, end });
+}
+
+test('stored candidates expire on file changes and unsupported replacement ranges; collapse restores preview width and draft', async ({ page, request }) => {
+  const r1 = await publish(request, 'selection-lifecycle', 'POST', reviewSite('R1'));
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.goto(latest('selection-lifecycle'));
+  const fullWidth = (await page.locator('#artifact-frame').boundingBox()).width;
+  expect(fullWidth).toBeGreaterThan(900);
+  await page.getByRole('button', { name: 'Comments' }).click();
+  const panelWidth = (await page.locator('#artifact-frame').boundingBox()).width;
+  expect(panelWidth).toBeLessThan(fullWidth - 300);
+  await page.getByRole('button', { name: 'Comment on this revision' }).click();
+  await page.locator('#comment-body').fill('Draft survives the panel toggle.');
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  expect((await page.locator('#artifact-frame').boundingBox()).width).toBeGreaterThan(900);
+  await page.getByRole('button', { name: 'Comments' }).click();
+  await expect(page.locator('#comment-body')).toHaveValue('Draft survives the panel toggle.');
+  expect((await page.locator('#artifact-frame').boundingBox()).width).toBeLessThan(fullWidth - 300);
+
+  await page.locator('#stored-source summary').click();
+  await expect(page.locator('#projection-selection')).toContainText('Stored source quote');
+  const quote = 'Stored source quote café 😀.';
+  const start = await page.locator('#projection-selection').evaluate((element, value) => element.textContent.indexOf(value), quote);
+  expect(start).toBeGreaterThanOrEqual(0);
+  await selectStoredText(page, start, start + quote.length);
+  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  await page.getByLabel('HTML file').selectOption('race.html');
+  await expect(page.locator('#projection-selection')).toContainText('Alternate stored source text.');
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.locator('#comment-body')).toHaveValue('Draft survives the panel toggle.');
+  await page.getByLabel('HTML file').selectOption('index.html');
+  await expect(page.locator('#projection-selection')).toContainText(quote);
+  await selectStoredText(page, start, start + quote.length);
+  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  const textLength = await page.locator('#projection-selection').evaluate(element => element.textContent.length);
+  await selectStoredText(page, 0, textLength);
+  await expect(page.locator('#selection-label')).toHaveText('Selection unavailable');
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.locator('#projection-meta')).toContainText('unsupported stored-text blocks');
+  await expect(page.locator('#comment-body')).toHaveValue('Draft survives the panel toggle.');
+  expect(await page.locator('#review-shell').getAttribute('data-revision-id')).toBe(r1.revision_id);
+});
+
+test('pinned thread and reply cursors reach later pages and recover after concurrent writes', async ({ page, request }) => {
+  test.setTimeout(120000);
+  const r1 = await publish(request, 'paged-feedback', 'POST', reviewSite('R1'));
+  let firstThread = '';
+  for (let i = 1; i <= 51; i++) {
+    const result = await postFeedback(request, 'paged-feedback', r1.revision_id, r1.artifact_id, i, `Thread ${i}`);
+    if (i === 1) firstThread = result.thread_id;
+  }
+  for (let i = 1; i <= 20; i++) {
+    await postFeedback(request, 'paged-feedback', r1.revision_id, r1.artifact_id, 100 + i, `Reply ${i} ${'x'.repeat(3500)}`, firstThread);
+  }
+  await page.goto(latest('paged-feedback'));
+  await page.getByRole('button', { name: 'Comments' }).click();
+  await expect(page.locator('.thread-button')).toHaveCount(50);
+  await expect(page.getByRole('button', { name: 'Load more threads' })).toBeVisible();
+  await postFeedback(request, 'paged-feedback', r1.revision_id, r1.artifact_id, 200, 'A concurrent thread');
+  await page.getByRole('button', { name: 'Load more threads' }).click();
+  await expect(page.locator('.thread-button')).toHaveCount(50);
+  await page.getByRole('button', { name: 'Load more threads' }).click();
+  await expect(page.locator('.thread-button')).toHaveCount(52);
+  await page.locator('.thread-button').first().click();
+  await expect(page.locator('#thread-title')).toContainText('Revision comment');
+  await expect(page.getByRole('button', { name: 'Load more replies' })).toBeVisible();
+  const firstPageCount = await page.locator('.comment-card').count();
+  expect(firstPageCount).toBeLessThan(21);
+  await postFeedback(request, 'paged-feedback', r1.revision_id, r1.artifact_id, 201, 'Concurrent reply', firstThread);
+  await page.getByRole('button', { name: 'Load more replies' }).click();
+  await expect(page.locator('.comment-card')).toHaveCount(firstPageCount);
+  await page.getByRole('button', { name: 'Load more replies' }).click();
+  await expect(page.locator('.comment-card')).toHaveCount(22);
+  await expect(page.getByRole('button', { name: 'Load more replies' })).toBeHidden();
+  await expect(page.locator('#comment-list')).toContainText('Concurrent reply');
+  await page.getByRole('button', { name: 'Reply', exact: true }).click();
+  await expect(page.locator('#draft-origin')).toContainText(firstThread.slice(0, 12));
+});
+
 test('the shared shell keeps R1 context, drafts and explicit writes through hostile hints and navigation', async ({ page, request }) => {
   const r1 = await publish(request, 'site', 'POST', reviewSite('R1'));
   const other = await publish(request, 'other', 'POST', { 'index.html': '<!doctype html><html><body><h1>Other latest</h1></body></html>' });

@@ -6,6 +6,7 @@
 
   const frame = document.getElementById("artifact-frame");
   const panel = document.getElementById("comments-panel");
+  const workspace = panel.parentElement;
   const toggle = document.getElementById("comments-toggle");
   const status = document.getElementById("panel-status");
   const suggestion = document.getElementById("selection-suggestion");
@@ -16,6 +17,8 @@
   const threadList = document.getElementById("thread-list");
   const threadDetail = document.getElementById("thread-detail");
   const commentList = document.getElementById("comment-list");
+  const moreThreads = document.getElementById("more-threads");
+  const moreComments = document.getElementById("more-comments");
   const draftSection = document.getElementById("draft-section");
   const draftBody = document.getElementById("comment-body");
   const draftOrigin = document.getElementById("draft-origin");
@@ -43,6 +46,9 @@
     projectionAfter: null,
     projectionGeneration: 0,
     feedbackGeneration: 0,
+    commentGeneration: 0,
+    threadCursor: null,
+    commentCursor: null,
   };
 
   history.replaceState({reviewShell: true, context: {...state.context}}, "", location.href);
@@ -144,6 +150,7 @@
 
   function openPanel() {
     panel.hidden = false;
+    workspace.classList.add("panel-open");
     toggle.setAttribute("aria-expanded", "true");
     document.getElementById("close-panel").focus();
     refreshFeedback();
@@ -152,6 +159,7 @@
 
   function closePanel() {
     panel.hidden = true;
+    workspace.classList.remove("panel-open");
     toggle.setAttribute("aria-expanded", "false");
     toggle.focus();
   }
@@ -184,24 +192,49 @@
     const generation = ++state.feedbackGeneration;
     const selected = {...context};
     threadList.replaceChildren();
+    state.threadCursor = null;
+    moreThreads.hidden = true;
     document.getElementById("revision-summary").textContent = `Comments and drafts stay on ${formatRevision(selected)}.`;
     setStatus("Loading comments…");
-    const query = `?revision_id=${encodeURIComponent(selected.revisionId)}&limit=50`;
     try {
-      const [summary, page] = await Promise.all([
-        readJSON(`${restBase(selected)}/summary?revision_id=${encodeURIComponent(selected.revisionId)}`),
-        readJSON(`${restBase(selected)}/threads${query}`),
-      ]);
+      const summary = await readJSON(`${restBase(selected)}/summary?revision_id=${encodeURIComponent(selected.revisionId)}`);
       if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
       document.getElementById("revision-summary").textContent = `${summary.thread_count} threads · ${summary.comment_count} comments on ${formatRevision(state.context)}.`;
-      for (const item of page.threads || []) addThreadButton(item);
-      setStatus((page.threads || []).length ? "Comments are shown as plain text." : "No comments on this revision yet.");
+      await loadThreadsPage(selected, generation);
     } catch (error) {
       if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
       setStatus(`Comments could not be loaded: ${error.message}`);
     }
     renderDrafts();
   }
+
+  async function loadThreadsPage(selected, generation) {
+    const cursor = state.threadCursor;
+    moreThreads.disabled = true;
+    try {
+      const url = `${restBase(selected)}/threads?revision_id=${encodeURIComponent(selected.revisionId)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      const page = await readJSON(url);
+      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      for (const item of page.threads || []) addThreadButton(item);
+      state.threadCursor = page.next_cursor || null;
+      moreThreads.hidden = !state.threadCursor;
+      setStatus(threadList.children.length ? "Comments are shown as plain text." : "No comments on this revision yet.");
+    } catch (error) {
+      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      if (cursor && error.code === "stale_cursor") {
+        setStatus("Comments changed. Reloading this revision from the first page.");
+        refreshFeedback(selected);
+      } else {
+        setStatus(`Comments could not be loaded: ${error.message}`);
+      }
+    } finally {
+      moreThreads.disabled = false;
+    }
+  }
+
+  moreThreads.addEventListener("click", () => {
+    if (state.threadCursor && !moreThreads.disabled) loadThreadsPage({...state.context}, state.feedbackGeneration);
+  });
 
   function addThreadButton(item) {
     const thread = item.thread;
@@ -220,22 +253,44 @@
   async function openThread(thread) {
     state.selectedThread = thread;
     const selected = {...state.context};
-    const generation = state.feedbackGeneration;
+    const generation = ++state.commentGeneration;
     document.getElementById("thread-title").textContent = `${threadLabel(thread)} · ${thread.state}`;
     threadDetail.hidden = false;
     commentList.replaceChildren();
-    const query = `?revision_id=${encodeURIComponent(thread.revision_id)}&limit=50`;
+    state.commentCursor = null;
+    moreComments.hidden = true;
+    await loadCommentsPage(thread, selected, generation);
+  }
+
+  async function loadCommentsPage(thread, selected, generation) {
+    const cursor = state.commentCursor;
+    moreComments.disabled = true;
     try {
-      const page = await readJSON(`${restBase(selected)}/threads/${encodeURIComponent(thread.thread_id)}/comments${query}`);
-      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
+      const url = `${restBase(selected)}/threads/${encodeURIComponent(thread.thread_id)}/comments?revision_id=${encodeURIComponent(thread.revision_id)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      const page = await readJSON(url);
+      if (generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
       for (const item of page.comments || []) addComment(item);
+      state.commentCursor = page.next_cursor || null;
+      moreComments.hidden = !state.commentCursor;
     } catch (error) {
-      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      if (generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
+      if (cursor && error.code === "stale_cursor") {
+        openThread(thread);
+        return;
+      }
       const message = document.createElement("p");
       message.textContent = `Comments could not be loaded: ${error.message}`;
       commentList.append(message);
+    } finally {
+      moreComments.disabled = false;
     }
   }
+
+  moreComments.addEventListener("click", () => {
+    if (state.selectedThread && state.commentCursor && !moreComments.disabled) {
+      loadCommentsPage(state.selectedThread, {...state.context}, state.commentGeneration);
+    }
+  });
 
   function addComment(item) {
     const card = document.createElement("article");
@@ -536,6 +591,7 @@
       projectionMeta.textContent = "";
     }
     state.selectedThread = null;
+    state.commentGeneration += 1;
     state.feedbackGeneration += 1;
     threadDetail.hidden = true;
     if (sourceDetails && !panel.hidden && next.format !== "text/markdown") loadProjectionFiles();
@@ -600,6 +656,11 @@
     const selected = {...state.context};
     const filePath = sourceFile.value;
     const generation = ++state.projectionGeneration;
+    if (hasPendingStoredProjection()) {
+      state.pendingAnchor = null;
+      suggestion.hidden = true;
+      confirmSelection.hidden = false;
+    }
     state.projection = null;
     state.projectionDisplayBlocks = [];
     projectionText.replaceChildren();
@@ -677,11 +738,13 @@
     if (displayStart === displayEnd) return;
     const block = state.projectionDisplayBlocks.find(item => displayStart >= item.displayStart && displayEnd <= item.displayEnd);
     if (!block) {
+      if (hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection spans unsupported blocks. Select within one block, choose another file, or comment on the revision.");
       projectionMeta.textContent = "This selection spans unsupported stored-text blocks. Select within one block, choose another file, or use a confirmed live hint or revision comment.";
       return;
     }
     const quote = selection.toString();
     if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) {
+      if (hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection is empty or too long. Select a smaller range or comment on the revision.");
       projectionMeta.textContent = "This selection is empty or longer than the supported limit. Choose a smaller selection or use a confirmed live hint or revision comment.";
       return;
     }

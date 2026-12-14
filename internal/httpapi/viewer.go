@@ -54,7 +54,8 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     .toolbar-actions { display: flex; flex: none; align-items: center; gap: 8px; }
     .revision-link { padding: 6px 9px; border: 1px solid #e1e8f5; border-radius: 999px; background: #f7f9fd; color: #53627b; font-size: .75rem; text-decoration: none; }
     .revision-notice { margin: 0; padding: 6px 20px; color: #53627b; font-size: .82rem; }
-    .workspace { display: grid; min-height: 0; flex: 1; grid-template-columns: minmax(0, 1fr) 370px; gap: 10px; padding: 10px; }
+    .workspace { display: grid; min-height: 0; flex: 1; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 10px; }
+    .workspace.panel-open { grid-template-columns: minmax(0, 1fr) 370px; }
     .preview { display: flex; min-width: 0; min-height: 0; }
     .preview iframe { display: block; width: 100%; min-height: 0; flex: 1; border: 1px solid #dce3ee; border-radius: 12px; background: #fff; box-shadow: 0 5px 20px #263c6310; }
     #comments-panel { display: flex; min-height: 0; flex-direction: column; gap: 12px; overflow: auto; padding: 14px; border: 1px solid #dce3ee; border-radius: 12px; background: #fff; }
@@ -87,6 +88,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     .new-revision-notice { color: #715515; }
     @media (max-width: 900px) {
       .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(14rem, 1fr) auto; }
+      .workspace.panel-open { grid-template-columns: minmax(0, 1fr); }
       .preview { min-height: 22rem; }
       #comments-panel { max-height: 46vh; }
     }
@@ -159,8 +161,8 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
           <p id="retry-status" class="status" role="status" aria-live="polite"></p>
         </section>
         <section id="draft-list-section" class="panel-section" hidden><h2>Saved in this page</h2><div id="draft-list" class="draft-list"></div></section>
-        <section id="thread-section" class="panel-section"><h2>Comments on this revision</h2><div id="thread-list" class="thread-list"></div></section>
-        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title">Thread</h2><div id="comment-list" class="comments-list"></div><button id="reply-thread" type="button">Reply</button></section>
+        <section id="thread-section" class="panel-section"><h2>Comments on this revision</h2><div id="thread-list" class="thread-list"></div><button id="more-threads" type="button" hidden>Load more threads</button></section>
+        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title">Thread</h2><div id="comment-list" class="comments-list"></div><button id="more-comments" type="button" hidden>Load more replies</button><button id="reply-thread" type="button">Reply</button></section>
         <details id="stored-source" class="panel-section" {{if or .Legacy (eq .Format "text/markdown")}}hidden{{end}}>
           <summary>Review trusted stored text (A)</summary>
           <p class="muted">Service-generated text from the independently chosen file and this pinned revision. It describes stored source, not the live page.</p>

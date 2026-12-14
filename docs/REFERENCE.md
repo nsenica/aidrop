@@ -164,6 +164,9 @@ service-generated stored text. Its UI shows that file path, digest, mapping
 version, coordinate units, and pinned revision separately from the live page.
 The text appears in a read-only text area that supports mouse and keyboard
 selection within one supported text block.
+Changing the stored file or making an unsupported replacement selection clears
+an unconfirmed stored-text suggestion. Confirmed drafts keep their captured
+source and revision.
 For a stored-source draft, the server validates coordinates against the exact
 retained source on send.
 The projection contains text nodes only; it is not a reconstruction of page
@@ -178,6 +181,9 @@ anchor, body, and operation ID are captured for an explicit draft and retained
 through panel collapse and supported linked-artifact navigation. Drafts are
 held in the current page only: reloading or closing the top-level page loses
 them. Navigating the embedded document can reset its native form state.
+The preview uses the full desktop width while Comments is closed. Thread and
+reply lists offer later pages on the pinned revision; when feedback changes
+during paging, the shell reloads the affected list from its first page.
 Network failures, request timeouts, 5xx responses, and feedback-overloaded 429
 responses keep the original intent and operation ID available for retry; a
 definite rejection is shown and leaves the draft available for correction.
