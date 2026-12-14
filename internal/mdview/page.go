@@ -379,12 +379,22 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
       const adapter = bindMarkdownSelections(document.querySelector(".prose"), document.getElementById("markdown-source"), sourceBytes, manifest);
       const status = document.getElementById("markdown-selection-status");
       const openSource = document.getElementById("markdown-open-source-selection");
+      const source = document.getElementById("markdown-source");
+      const article = document.querySelector(".prose");
       let pendingSourceRange;
-      const send = anchor => {
-        if (window.parent !== window) window.parent.postMessage({type:"aidrop-review-selection", anchor}, "*");
+      let gesture = "";
+      const post = message => {
+        if (window.parent !== window) window.parent.postMessage(message, "*");
       };
-      const showFallback = result => {
-        if (!result.reason || result.reason === "empty_selection") return;
+      const send = (anchor, terminal = false) => {
+        post({type:"aidrop-review-selection", anchor, terminal});
+      };
+      const showFallback = (result, terminal = false) => {
+        if (!result.reason) return;
+        if (terminal || (result.reason !== "empty_selection" && result.reason !== "outside_preview")) {
+          post({type:"aidrop-review-selection-unavailable", reason:result.reason});
+        }
+        if (result.reason === "empty_selection") return;
         pendingSourceRange = result.source_range;
         status.textContent = result.next === "source_pane"
           ? "Rendered selection unavailable (" + result.reason + "). Open the original source or comment on this revision."
@@ -392,28 +402,61 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
         status.hidden = false;
         openSource.hidden = result.next !== "source_pane";
       };
-      document.addEventListener("selectionchange", () => {
+      const rendered = terminal => {
         const selection = window.getSelection();
-        if (!selection || selection.rangeCount !== 1) return;
+        if (!selection || selection.rangeCount !== 1) {
+          if (terminal) showFallback({reason:"empty_selection", next:"source_pane"}, true);
+          return;
+        }
         const result = adapter.captureRendered(selection.getRangeAt(0));
         if (result.selection) {
           status.hidden = true;
           openSource.hidden = true;
-          send({type:"markdown_rendered", markdown_rendered:result.selection});
+          send({type:"markdown_rendered", markdown_rendered:result.selection}, terminal);
         } else {
-          showFallback(result);
+          showFallback(result, terminal);
         }
-      });
-      const source = document.getElementById("markdown-source");
-      source.addEventListener("select", () => {
+      };
+      const captureSource = terminal => {
         const result = adapter.captureSource();
         if (result.selection) {
           status.hidden = true;
           openSource.hidden = true;
-          send({type:"markdown_source", markdown_source:result.selection});
+          send({type:"markdown_source", markdown_source:result.selection}, terminal);
         } else {
-          showFallback(result);
+          showFallback(result, terminal);
         }
+      };
+      const begin = surface => {
+        gesture = surface;
+        post({type:"aidrop-review-selection-begin"});
+      };
+      const complete = () => {
+        const surface = gesture;
+        gesture = "";
+        if (surface === "rendered") rendered(true);
+        else if (surface === "source") captureSource(true);
+      };
+      article.addEventListener("mousedown", () => begin("rendered"));
+      source.addEventListener("mousedown", () => begin("source"));
+      for (const [element, surface] of [[article, "rendered"], [source, "source"]]) {
+        element.addEventListener("keydown", event => {
+          if (event.shiftKey || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) begin(surface);
+        });
+        element.addEventListener("keyup", complete);
+      }
+      document.addEventListener("mouseup", complete);
+      window.addEventListener("blur", () => {
+        if (gesture) {
+          gesture = "";
+          showFallback({reason:"interrupted_selection", next:"source_pane"}, true);
+        }
+      });
+      document.addEventListener("selectionchange", () => {
+        if (!gesture) rendered(false);
+      });
+      source.addEventListener("select", () => {
+        if (!gesture) captureSource(true);
       });
       openSource.addEventListener("click", () => {
         adapter.openSource(pendingSourceRange);

@@ -49,6 +49,9 @@
     commentGeneration: 0,
     threadCursor: null,
     commentCursor: null,
+    threadRequest: null,
+    commentRequest: null,
+    projectionGesture: null,
   };
 
   history.replaceState({reviewShell: true, context: {...state.context}}, "", location.href);
@@ -190,6 +193,8 @@
   async function refreshFeedback(context = state.context) {
     if (panel.hidden) return;
     const generation = ++state.feedbackGeneration;
+    state.threadRequest = null;
+    moreThreads.disabled = false;
     const selected = {...context};
     threadList.replaceChildren();
     state.threadCursor = null;
@@ -209,18 +214,21 @@
   }
 
   async function loadThreadsPage(selected, generation) {
+    if (state.threadRequest || generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
     const cursor = state.threadCursor;
+    const request = {generation, cursor};
+    state.threadRequest = request;
     moreThreads.disabled = true;
     try {
       const url = `${restBase(selected)}/threads?revision_id=${encodeURIComponent(selected.revisionId)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
       const page = await readJSON(url);
-      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      if (state.threadRequest !== request || generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
       for (const item of page.threads || []) addThreadButton(item);
       state.threadCursor = page.next_cursor || null;
       moreThreads.hidden = !state.threadCursor;
       setStatus(threadList.children.length ? "Comments are shown as plain text." : "No comments on this revision yet.");
     } catch (error) {
-      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      if (state.threadRequest !== request || generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
       if (cursor && error.code === "stale_cursor") {
         setStatus("Comments changed. Reloading this revision from the first page.");
         refreshFeedback(selected);
@@ -228,7 +236,10 @@
         setStatus(`Comments could not be loaded: ${error.message}`);
       }
     } finally {
-      moreThreads.disabled = false;
+      if (state.threadRequest === request) {
+        state.threadRequest = null;
+        moreThreads.disabled = false;
+      }
     }
   }
 
@@ -254,6 +265,8 @@
     state.selectedThread = thread;
     const selected = {...state.context};
     const generation = ++state.commentGeneration;
+    state.commentRequest = null;
+    moreComments.disabled = false;
     document.getElementById("thread-title").textContent = `${threadLabel(thread)} · ${thread.state}`;
     threadDetail.hidden = false;
     commentList.replaceChildren();
@@ -263,26 +276,34 @@
   }
 
   async function loadCommentsPage(thread, selected, generation) {
+    if (state.commentRequest || generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
     const cursor = state.commentCursor;
+    const request = {generation, cursor, threadId: thread.thread_id};
+    state.commentRequest = request;
     moreComments.disabled = true;
     try {
       const url = `${restBase(selected)}/threads/${encodeURIComponent(thread.thread_id)}/comments?revision_id=${encodeURIComponent(thread.revision_id)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
       const page = await readJSON(url);
-      if (generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
+      if (state.commentRequest !== request || generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
+      commentList.querySelector(".comments-load-error")?.remove();
       for (const item of page.comments || []) addComment(item);
       state.commentCursor = page.next_cursor || null;
       moreComments.hidden = !state.commentCursor;
     } catch (error) {
-      if (generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
+      if (state.commentRequest !== request || generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
       if (cursor && error.code === "stale_cursor") {
         openThread(thread);
         return;
       }
       const message = document.createElement("p");
+      message.className = "comments-load-error";
       message.textContent = `Comments could not be loaded: ${error.message}`;
       commentList.append(message);
     } finally {
-      moreComments.disabled = false;
+      if (state.commentRequest === request) {
+        state.commentRequest = null;
+        moreComments.disabled = false;
+      }
     }
   }
 
@@ -460,8 +481,19 @@
     return state.pendingAnchor && state.pendingAnchor.anchor.type === "stored_projection";
   }
 
+  function hasTrustedStoredSelection() {
+    return hasPendingStoredProjection() || !!state.projectionGesture;
+  }
+
   confirmSelection.addEventListener("click", () => {
-    if (!state.pendingAnchor) return;
+    if (!state.pendingAnchor || state.projectionGesture || !sameRevision(state.pendingAnchor.context, state.context)) return;
+    if (hasPendingStoredProjection()) {
+      const source = state.pendingAnchor.anchor.stored_projection;
+      if (!state.projection || source.file_path !== state.projection.file_path || source.file_sha256 !== state.projection.file_sha256) {
+        showSelectionUnavailable("The stored source changed. Select text again or comment on the revision.");
+        return;
+      }
+    }
     const pending = state.pendingAnchor;
     state.pendingAnchor = null;
     suggestion.hidden = true;
@@ -489,19 +521,30 @@
   window.addEventListener("message", event => {
     if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
     const now = Date.now();
+    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-begin") {
+      if (!hasTrustedStoredSelection()) showSelectionUnavailable("Selection in progress. Complete it to review the new context, or comment on the revision.");
+      return;
+    }
+    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-unavailable" &&
+        typeof event.data.reason === "string" && /^[a-z_]{1,40}$/.test(event.data.reason) && event.data.reason !== "selection_too_large") {
+      if (!hasTrustedStoredSelection()) showSelectionUnavailable(`The Markdown selection is unavailable (${event.data.reason}). Choose original source or comment on the revision.`);
+      return;
+    }
     if (event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
       if (now - lastUnavailableAt < 80) return;
       lastUnavailableAt = now;
-      if (hasPendingStoredProjection()) return;
+      if (hasTrustedStoredSelection()) return;
       showSelectionUnavailable("This live selection exceeds the supported 1,500-byte limit. Select a shorter range, choose text from Review trusted stored text (A), or use Comment on this revision.");
       return;
     }
-    if (now - lastMessageAt < 80) return;
-    lastMessageAt = now;
+    if (!(state.context.format === "text/markdown" && event.data.terminal === true)) {
+      if (now - lastMessageAt < 80) return;
+      lastMessageAt = now;
+    }
     if (event.data.type === "aidrop-review-selection") {
       const anchor = messageAnchor(event.data.anchor);
       if (!anchor) return;
-      if (hasPendingStoredProjection()) return;
+      if (hasTrustedStoredSelection()) return;
       const label = anchor.type === "live_hint" ? "Unverified live selection (hint only)" :
         anchor.type === "markdown_source" ? "Original Markdown source (server checks exact bytes)" :
         "Rendered Markdown selection (server checks the mapping)";
@@ -554,6 +597,7 @@
   function applyContext(next) {
     state.context = next;
     state.pendingAnchor = null;
+    state.projectionGesture = null;
     suggestion.hidden = true;
     confirmSelection.hidden = false;
     state.pendingNavigation = "";
@@ -593,6 +637,10 @@
     state.selectedThread = null;
     state.commentGeneration += 1;
     state.feedbackGeneration += 1;
+    state.commentRequest = null;
+    state.threadRequest = null;
+    moreComments.disabled = false;
+    moreThreads.disabled = false;
     threadDetail.hidden = true;
     if (sourceDetails && !panel.hidden && next.format !== "text/markdown") loadProjectionFiles();
   }
@@ -656,6 +704,7 @@
     const selected = {...state.context};
     const filePath = sourceFile.value;
     const generation = ++state.projectionGeneration;
+    state.projectionGesture = null;
     if (hasPendingStoredProjection()) {
       state.pendingAnchor = null;
       suggestion.hidden = true;
@@ -693,8 +742,18 @@
       for (const eventName of ["paste", "cut", "drop"]) {
         selectionArea.addEventListener(eventName, event => event.preventDefault());
       }
-      selectionArea.addEventListener("mouseup", captureProjectionSelection);
-      selectionArea.addEventListener("keyup", captureProjectionSelection);
+      selectionArea.addEventListener("mousedown", () => beginProjectionSelection(selectionArea));
+      selectionArea.addEventListener("mouseup", () => {
+        if (!state.projectionGesture) captureProjectionSelection(selectionArea);
+      });
+      selectionArea.addEventListener("touchstart", () => beginProjectionSelection(selectionArea), {passive: true});
+      selectionArea.addEventListener("keydown", event => {
+        if (event.shiftKey || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) beginProjectionSelection(selectionArea);
+      });
+      selectionArea.addEventListener("keyup", () => {
+        if (state.projectionGesture?.area === selectionArea) completeProjectionSelection();
+        else captureProjectionSelection(selectionArea);
+      });
       projectionText.replaceChildren(selectionArea);
       projectionMeta.textContent = `Stored file: ${projection.file_path || "standalone HTML"} · ${formatRevision(selected)} · SHA-256 ${projection.file_sha256} · ${projection.mapping_version} · ${projection.units} · server validates on send.`;
       if (!projection.blocks.length) projectionMeta.textContent += " No supported prose was found; use a live hint or revision comment.";
@@ -725,32 +784,70 @@
     return range.toString().length;
   }
 
-  function captureProjectionSelection(event) {
-    if (!state.projection) return;
-    const selectionArea = event.currentTarget;
-    if (!(selectionArea instanceof HTMLElement) || selectionArea.id !== "projection-selection") return;
+  function beginProjectionSelection(area) {
+    state.projectionGesture = {area, projection: state.projection, context: {...state.context}};
+    if (hasPendingStoredProjection()) showSelectionUnavailable("Selection in progress. Complete it to review the new stored text, or comment on the revision.");
+  }
+
+  function completeProjectionSelection() {
+    const gesture = state.projectionGesture;
+    if (!gesture) return;
+    state.projectionGesture = null;
+    if (gesture.area !== document.getElementById("projection-selection") || gesture.projection !== state.projection || !sameRevision(gesture.context, state.context)) return;
+    captureProjectionSelection(gesture.area, true);
+  }
+
+  document.addEventListener("mouseup", completeProjectionSelection);
+  document.addEventListener("touchend", completeProjectionSelection);
+  document.addEventListener("touchcancel", () => {
+    if (state.projectionGesture) {
+      state.projectionGesture = null;
+      showSelectionUnavailable("The stored-text selection was interrupted. Select again or comment on the revision.");
+    }
+  });
+  window.addEventListener("blur", () => {
+    if (state.projectionGesture) {
+      state.projectionGesture = null;
+      showSelectionUnavailable("The stored-text selection was interrupted. Select again or comment on the revision.");
+    }
+  });
+
+  function captureProjectionSelection(selectionArea, replacement = false) {
+    if (!state.projection || selectionArea !== document.getElementById("projection-selection")) return;
     const selection = window.getSelection();
-    if (!selection || selection.rangeCount !== 1) return;
+    if (!selection || selection.rangeCount !== 1) {
+      if (replacement) showSelectionUnavailable("The stored-text selection did not complete. Select again or comment on the revision.");
+      return;
+    }
     const range = selection.getRangeAt(0);
-    if (!selectionArea.contains(range.startContainer) || !selectionArea.contains(range.endContainer)) return;
+    if (!selectionArea.contains(range.startContainer) || !selectionArea.contains(range.endContainer)) {
+      if (replacement) showSelectionUnavailable("The new stored-text selection extends outside the source. Select within one block or comment on the revision.");
+      return;
+    }
     const displayStart = rangeOffset(selectionArea, range.startContainer, range.startOffset);
     const displayEnd = rangeOffset(selectionArea, range.endContainer, range.endOffset);
-    if (displayStart === displayEnd) return;
+    if (displayStart === displayEnd) {
+      if (replacement) showSelectionUnavailable("The stored-text selection is empty. Select text or comment on the revision.");
+      return;
+    }
     const block = state.projectionDisplayBlocks.find(item => displayStart >= item.displayStart && displayEnd <= item.displayEnd);
     if (!block) {
-      if (hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection spans unsupported blocks. Select within one block, choose another file, or comment on the revision.");
+      if (replacement || hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection spans unsupported blocks. Select within one block, choose another file, or comment on the revision.");
       projectionMeta.textContent = "This selection spans unsupported stored-text blocks. Select within one block, choose another file, or use a confirmed live hint or revision comment.";
       return;
     }
     const quote = selection.toString();
     if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) {
-      if (hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection is empty or too long. Select a smaller range or comment on the revision.");
+      if (replacement || hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection is empty or too long. Select a smaller range or comment on the revision.");
       projectionMeta.textContent = "This selection is empty or longer than the supported limit. Choose a smaller selection or use a confirmed live hint or revision comment.";
       return;
     }
     const start = block.start + displayStart - block.displayStart;
     const end = block.start + displayEnd - block.displayStart;
-    if (start >= end || end > block.end) return;
+    if (start >= end || end > block.end) {
+      if (replacement) showSelectionUnavailable("The stored-text range is unavailable. Select text again or comment on the revision.");
+      return;
+    }
     const file = state.projection;
     const anchor = {type: "stored_projection", stored_projection: {
       file_path: file.file_path, file_sha256: file.file_sha256, mapping_version: file.mapping_version,

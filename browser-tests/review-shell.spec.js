@@ -127,6 +127,127 @@ async function selectStoredText(page, start, end) {
   }, { start, end });
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function storedEdge(pane, quote, end) {
+  return pane.evaluate((node, value) => {
+    const text = node.firstChild;
+    const start = text.data.indexOf(value.quote);
+    if (start < 0) throw new Error('Missing stored fixture quote');
+    const range = document.createRange();
+    range.setStart(text, start);
+    range.setEnd(text, start + value.quote.length);
+    const rects = [...range.getClientRects()];
+    const rect = value.end ? rects.at(-1) : rects[0];
+    return { x: value.end ? rect.right + 1 : rect.left + 1, y: (rect.top + rect.bottom) / 2 };
+  }, { quote, end });
+}
+
+async function dragStored(page, pane, from, to, outside = false) {
+  const start = await storedEdge(pane, from, false);
+  const end = await storedEdge(pane, to, true);
+  await page.mouse.move(start.x, start.y);
+  await page.mouse.down();
+  await page.mouse.move(end.x, end.y, { steps: 12 });
+  if (outside) {
+    const box = await pane.boundingBox();
+    await page.mouse.move(end.x, box.y + box.height + 5, { steps: 8 });
+  }
+  await page.mouse.up();
+}
+
+async function dragMarkdown(page, frame, from, to) {
+  const prose = frame.getByRole('article', { name: 'Rendered Markdown' });
+  const edge = (quote, end) => prose.getByText(quote, { exact: true }).evaluate((node, atEnd) => {
+    const range = document.createRange();
+    range.selectNodeContents(node.firstChild);
+    const rect = range.getBoundingClientRect();
+    return { x: atEnd ? rect.right + 1 : rect.left + 1, y: (rect.top + rect.bottom) / 2 };
+  }, end);
+  const [start, finish, bounds] = await Promise.all([edge(from, false), edge(to, true), page.locator('#artifact-frame').boundingBox()]);
+  await page.mouse.move(bounds.x + start.x, bounds.y + start.y);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + finish.x, bounds.y + finish.y, { steps: 12 });
+  await page.mouse.up();
+}
+
+test('native stored replacement released outside the pane retires the prior quote without changing a confirmed draft', async ({ page, request }) => {
+  const artifact = 'native-replacement';
+  const identity = await publish(request, artifact, 'POST', {
+    'index.html': '<!doctype html><html><body><p>Earlier stored quote.</p><p>Second stored passage.</p><p>Third stored passage.</p></body></html>',
+  });
+  await page.setViewportSize({ width: 1300, height: 1100 });
+  await page.goto(latest(artifact));
+  await page.getByRole('button', { name: 'Comments', exact: true }).click();
+  await page.locator('#stored-source summary').click();
+  const pane = page.locator('#projection-selection');
+  await pane.scrollIntoViewIfNeeded();
+  await dragStored(page, pane, 'Earlier stored quote.', 'Earlier stored quote.');
+  await expect(page.locator('#selection-quote')).toHaveText('Earlier stored quote.');
+  await dragStored(page, pane, 'Second stored passage.', 'Third stored passage.', true);
+  expect(await page.evaluate(() => String(getSelection()))).toMatch(/Second stored passage\.\s+Third stored passage\./);
+  await expect(page.locator('#selection-label')).toHaveText('Selection unavailable');
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await dragStored(page, pane, 'Second stored passage.', 'Second stored passage.');
+  await expect(page.locator('#selection-quote')).toHaveText('Second stored passage.');
+  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.locator('#comment-body').fill('Confirmed draft stays on the second passage.');
+  const interrupted = await storedEdge(pane, 'Earlier stored quote.', false);
+  await page.mouse.move(interrupted.x, interrupted.y);
+  await page.mouse.down();
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.mouse.move(interrupted.x, interrupted.y - 30);
+  await page.mouse.up();
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.locator('#comment-body')).toHaveValue('Confirmed draft stays on the second passage.');
+  await dragStored(page, pane, 'Earlier stored quote.', 'Third stored passage.', true);
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.locator('#comment-body')).toHaveValue('Confirmed draft stays on the second passage.');
+  const storedSend = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/feedback'));
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  expect((await storedSend).status()).toBe(201);
+  const saved = await request.get(`/api/v1/review/projects/${project}/artifacts/${artifact}/threads?revision_id=${identity.revision_id}`);
+  expect(saved.status()).toBe(200);
+  const [item] = (await saved.json()).threads;
+  expect(item.thread.context.anchor.stored_projection.quote).toBe('Second stored passage.');
+});
+
+test('unsupported native Markdown replacement retires rendered context and offers source fallback', async ({ page, request }) => {
+  const identity = await publishMarkdown(request, 'native-markdown', 'Earlier Markdown quote.\n\nSecond Markdown passage.\n\nThird Markdown passage.\n');
+  await page.setViewportSize({ width: 1300, height: 1100 });
+  await page.goto(latest('native-markdown'));
+  await page.getByRole('button', { name: 'Comments', exact: true }).click();
+  const frame = page.frameLocator('#artifact-frame');
+  await dragMarkdown(page, frame, 'Earlier Markdown quote.', 'Earlier Markdown quote.');
+  await expect(page.locator('#selection-quote')).toHaveText('Earlier Markdown quote.');
+  await dragMarkdown(page, frame, 'Second Markdown passage.', 'Third Markdown passage.');
+  await expect(frame.locator('#markdown-selection-status')).toContainText('multi_block');
+  await expect(page.locator('#selection-label')).toHaveText('Selection unavailable');
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await frame.getByRole('button', { name: 'Open original source' }).click();
+  await frame.locator('#markdown-source').evaluate(node => {
+    node.setSelectionRange(0, 'Earlier Markdown quote.'.length);
+    node.dispatchEvent(new Event('select'));
+  });
+  await expect(page.locator('#selection-quote')).toHaveText('Earlier Markdown quote.');
+  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.locator('#comment-body').fill('Source fallback after unsupported rendered selection.');
+  const markdownSend = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/feedback'));
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  expect((await markdownSend).status()).toBe(201);
+  const saved = await request.get(`/api/v1/review/projects/${project}/artifacts/native-markdown/threads?revision_id=${identity.revision_id}`);
+  expect(saved.status()).toBe(200);
+  const [item] = (await saved.json()).threads;
+  expect(item.thread.context.anchor.type).toBe('markdown_source');
+  expect(item.thread.context.anchor.markdown_source.quote).toBe('Earlier Markdown quote.');
+});
+
 test('stored candidates expire on file changes and unsupported replacement ranges; collapse restores preview width and draft', async ({ page, request }) => {
   const r1 = await publish(request, 'selection-lifecycle', 'POST', reviewSite('R1'));
   await page.setViewportSize({ width: 1024, height: 768 });
@@ -202,6 +323,175 @@ test('pinned thread and reply cursors reach later pages and recover after concur
   await expect(page.locator('#comment-list')).toContainText('Concurrent reply');
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(page.locator('#draft-origin')).toContainText(firstThread.slice(0, 12));
+});
+
+test('obsolete reply continuations cannot release or change the current thread in either response order', async ({ page, request }) => {
+  test.setTimeout(120000);
+  const artifact = 'reply-ownership';
+  const identity = await publish(request, artifact, 'POST', { 'index.html': '<p>Paging</p>' });
+  const a = (await postFeedback(request, artifact, identity.revision_id, identity.artifact_id, 1, 'Thread A')).thread_id;
+  const b = (await postFeedback(request, artifact, identity.revision_id, identity.artifact_id, 2, 'Thread B')).thread_id;
+  for (let n = 1; n <= 20; n++) {
+    await postFeedback(request, artifact, identity.revision_id, identity.artifact_id, 2 * n + 1, `A reply ${n} ${'x'.repeat(3500)}`, a);
+    await postFeedback(request, artifact, identity.revision_id, identity.artifact_id, 2 * n + 2, `B reply ${n} ${'x'.repeat(3500)}`, b);
+  }
+  const base = `/api/v1/review/projects/${project}/artifacts/${artifact}/threads/`;
+  for (const order of ['obsolete-first', 'current-first']) {
+    await page.goto(latest(artifact));
+    await page.getByRole('button', { name: 'Comments', exact: true }).click();
+    const buttons = page.locator('.thread-button');
+    await expect(buttons).toHaveCount(2);
+    const heldA = deferred();
+    const heldB = deferred();
+    const releaseA = deferred();
+    const releaseB = deferred();
+    const settledA = deferred();
+    const settledB = deferred();
+    let bRequests = 0;
+    const handler = async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path.includes(`/${a}/`)) {
+        heldA.resolve();
+        await releaseA.promise;
+        await route.abort('failed');
+        settledA.resolve();
+      } else if (path.includes(`/${b}/`)) {
+        bRequests++;
+        heldB.resolve();
+        await releaseB.promise;
+        await route.continue();
+        settledB.resolve();
+      } else {
+        await route.continue();
+      }
+    };
+    await page.route(url => url.pathname.startsWith(base) && url.pathname.endsWith('/comments') && url.searchParams.has('cursor'), handler);
+    await buttons.nth(0).click();
+    const more = page.getByRole('button', { name: 'Load more replies' });
+    await expect(more).toBeVisible();
+    await more.click();
+    await heldA.promise;
+    await buttons.nth(1).click();
+    await more.click();
+    await heldB.promise;
+    if (order === 'obsolete-first') {
+      releaseA.resolve();
+      await settledA.promise;
+      await expect(more).toBeDisabled();
+      await more.evaluate(node => node.click());
+      expect(bRequests).toBe(1);
+      releaseB.resolve();
+      await settledB.promise;
+    } else {
+      releaseB.resolve();
+      await settledB.promise;
+      await expect(page.locator('.comment-card')).toHaveCount(21);
+      releaseA.resolve();
+      await settledA.promise;
+    }
+    await expect(page.locator('.comment-card')).toHaveCount(21);
+    const rows = (await page.locator('.comment-card p').allTextContents()).map(text => text.split(' ').slice(0, 3).join(' '));
+    expect(rows).toEqual(['Thread B', ...Array.from({ length: 20 }, (_, i) => `B reply ${i + 1}`)]);
+    expect(bRequests).toBe(1);
+    await page.unrouteAll({ behavior: 'wait' });
+  }
+  await page.goto(latest(artifact));
+  await page.getByRole('button', { name: 'Comments', exact: true }).click();
+  await page.locator('.thread-button').nth(1).click();
+  const moreReplies = page.getByRole('button', { name: 'Load more replies' });
+  let failedReply = false;
+  await page.route(url => url.pathname.includes(`/${b}/comments`) && url.searchParams.has('cursor'), async route => {
+    if (!failedReply) {
+      failedReply = true;
+      await route.abort('failed');
+    } else await route.continue();
+  });
+  await moreReplies.click();
+  await expect(page.locator('#comment-list')).toContainText('Comments could not be loaded');
+  await expect(moreReplies).toBeEnabled();
+  await moreReplies.click();
+  await expect(page.locator('.comment-card')).toHaveCount(21);
+  await expect(page.locator('.comments-load-error')).toHaveCount(0);
+  expect(failedReply).toBe(true);
+});
+
+test('obsolete thread continuations cannot release a refreshed list or append duplicate rows', async ({ page, request }) => {
+  test.setTimeout(120000);
+  const artifact = 'thread-ownership';
+  const identity = await publish(request, artifact, 'POST', { 'index.html': '<p>Paging</p>' });
+  for (let n = 1; n <= 52; n++) {
+    await postFeedback(request, artifact, identity.revision_id, identity.artifact_id, n, `Thread ${n}`);
+  }
+  const base = `/api/v1/review/projects/${project}/artifacts/${artifact}/threads`;
+  for (const order of ['obsolete-first', 'current-first']) {
+    await page.goto(latest(artifact));
+    await page.getByRole('button', { name: 'Comments', exact: true }).click();
+    await expect(page.locator('.thread-button')).toHaveCount(50);
+    const heldA = deferred();
+    const heldB = deferred();
+    const releaseA = deferred();
+    const releaseB = deferred();
+    const settledA = deferred();
+    const settledB = deferred();
+    let requests = 0;
+    await page.route(url => url.pathname === base && url.searchParams.has('cursor'), async route => {
+      requests++;
+      if (requests === 1) {
+        heldA.resolve();
+        await releaseA.promise;
+        await route.abort('failed');
+        settledA.resolve();
+      } else {
+        heldB.resolve();
+        await releaseB.promise;
+        await route.continue();
+        settledB.resolve();
+      }
+    });
+    const more = page.getByRole('button', { name: 'Load more threads' });
+    await more.click();
+    await heldA.promise;
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: 'Comments', exact: true }).click();
+    await expect(page.locator('.thread-button')).toHaveCount(50);
+    await more.click();
+    await heldB.promise;
+    if (order === 'obsolete-first') {
+      releaseA.resolve();
+      await settledA.promise;
+      await expect(more).toBeDisabled();
+      await more.evaluate(node => node.click());
+      expect(requests).toBe(2);
+      releaseB.resolve();
+      await settledB.promise;
+    } else {
+      releaseB.resolve();
+      await settledB.promise;
+      await expect(page.locator('.thread-button')).toHaveCount(52);
+      releaseA.resolve();
+      await settledA.promise;
+    }
+    await expect(page.locator('.thread-button')).toHaveCount(52);
+    expect(requests).toBe(2);
+    await expect(more).toBeHidden();
+    await page.unrouteAll({ behavior: 'wait' });
+  }
+  await page.goto(latest(artifact));
+  await page.getByRole('button', { name: 'Comments', exact: true }).click();
+  const moreThreads = page.getByRole('button', { name: 'Load more threads' });
+  let failedThread = false;
+  await page.route(url => url.pathname === base && url.searchParams.has('cursor'), async route => {
+    if (!failedThread) {
+      failedThread = true;
+      await route.abort('failed');
+    } else await route.continue();
+  });
+  await moreThreads.click();
+  await expect(page.locator('#panel-status')).toContainText('Comments could not be loaded');
+  await expect(moreThreads).toBeEnabled();
+  await moreThreads.click();
+  await expect(page.locator('.thread-button')).toHaveCount(52);
+  expect(failedThread).toBe(true);
 });
 
 test('the shared shell keeps R1 context, drafts and explicit writes through hostile hints and navigation', async ({ page, request }) => {
