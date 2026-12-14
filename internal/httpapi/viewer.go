@@ -117,10 +117,15 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         <button id="comments-toggle" type="button" aria-controls="comments-panel" aria-expanded="false" {{if .Legacy}}disabled title="Comments require retained revisions"{{end}}>Comments</button>
       </div>
     </header>
+    <section id="navigation-suggestion" class="suggestion" role="status" aria-live="polite" aria-label="Linked artifact suggestion" hidden>
+      <strong>Linked artifact suggestion</strong>
+      <p id="navigation-label" class="muted"></p>
+      <div class="form-actions"><button id="open-linked-artifact" type="button">Open linked artifact</button><button id="dismiss-navigation" type="button">Dismiss</button></div>
+    </section>
     {{if and (ne .Format "text/markdown") (not .Legacy)}}<p class="revision-notice">{{if .ZIP}}Relative site URLs stay in this revision. {{end}}root-relative or absolute URLs can leave this revision. HTML base URLs are disabled.</p>{{end}}
     <div class="workspace">
       <section class="preview" aria-label="Published content">
-        <iframe id="artifact-frame" name="artifact-frame" src="{{.ContentURL}}" title="{{.Artifact}} published content" sandbox="{{if .Legacy}}allow-scripts allow-top-navigation-by-user-activation{{else}}allow-scripts{{end}}" referrerpolicy="no-referrer"></iframe>
+        <iframe id="artifact-frame" name="artifact-frame" src="{{.ContentURL}}" data-content-url="{{.ContentURL}}" title="{{.Artifact}} published content" sandbox="{{if .Legacy}}allow-scripts allow-top-navigation-by-user-activation{{else}}allow-scripts{{end}}" referrerpolicy="no-referrer"></iframe>
       </section>
       <aside id="comments-panel" aria-label="Comments and review source" hidden>
         <header class="panel-heading"><h1>Review comments</h1><button id="close-panel" type="button">Close</button></header>
@@ -129,11 +134,6 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
           <h2 id="revision-summary-title">This published revision</h2>
           <p id="revision-summary" class="muted">Comments and drafts stay on the selected revision.</p>
           <button id="revision-comment" type="button">Comment on this revision</button>
-        </section>
-        <section id="navigation-suggestion" class="suggestion" hidden>
-          <strong>Linked artifact suggestion</strong>
-          <p id="navigation-label" class="muted"></p>
-          <div class="form-actions"><button id="open-linked-artifact" type="button">Open linked artifact</button><button id="dismiss-navigation" type="button">Dismiss</button></div>
         </section>
         <section id="selection-suggestion" class="suggestion" aria-label="Pending selection" hidden>
           <strong id="selection-label"></strong>

@@ -649,7 +649,11 @@ document.addEventListener("selectionchange", function () {
   const selection = window.getSelection();
   if (!selection || selection.rangeCount !== 1) return;
   const quote = selection.toString();
-  if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) return;
+  if (!quote.trim()) return;
+  if (new TextEncoder().encode(quote).length > 1500) {
+    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"selection_too_large"}, "*");
+    return;
+  }
   window.parent.postMessage({type:"aidrop-review-selection", anchor:{type:"live_hint", live_hint:{quote:quote}}}, "*");
 });
 document.addEventListener("click", function (event) {

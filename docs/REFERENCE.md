@@ -155,6 +155,9 @@ shell only after confirmation and resolve to the destination's latest
 supported preview. Supported relative links inside a ZIP remain pinned to its
 selected revision. Browser-enforced root, external, base-URL, or unsupported
 navigation behavior can leave the revision or remain unavailable.
+Each in-shell history entry retains the immutable artifact and revision context
+shown when it was created, so Back and Forward restore that selection even if a
+latest alias has advanced since then.
 
 The shell can also list retained HTML files and display the selected file's
 service-generated stored text. Its UI shows that file path, digest, mapping
@@ -173,6 +176,12 @@ anchor, body, and operation ID are captured for an explicit draft and retained
 through panel collapse and supported linked-artifact navigation. Drafts are
 held in the current page only: reloading or closing the top-level page loses
 them. Navigating the embedded document can reset its native form state.
+Network failures, request timeouts, and 5xx responses keep the original intent
+and operation ID available for retry; a definite 4xx rejection is shown as a
+rejection and leaves the draft available for correction.
+Live selections over the 1,500-byte limit retire the previous candidate and
+show a reason with shorter-selection, stored-text, and revision-comment
+fallbacks.
 
 The declared stored-text support is the bounded subset in
 [`HTML_PROJECTION.md`](HTML_PROJECTION.md). The browser tests exercise the Go
@@ -628,6 +637,11 @@ by the review shell require confirmation before changing the displayed
 artifact. Fragment and ordinary relative links stay within the pinned preview
 when they resolve inside it.
 Markdown is rendered with raw HTML sanitized and dangerous links disabled.
+The revision-bound Markdown child response also carries `sandbox allow-scripts`
+and `frame-ancestors 'self'`, so a direct request has the same opaque origin as
+the embedded child while the trusted shell can still frame it. Local Mermaid
+and PlantUML rendering and server-validated Markdown coordinates remain
+available under that policy.
 This keeps published content isolated from the AI Drop management origin;
 pages that require same-origin browser APIs will not work as ordinary
 unrestricted sites.

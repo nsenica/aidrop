@@ -112,10 +112,17 @@ func TestSharedReviewShellPinsMarkdownAndServesStoredText(t *testing.T) {
 		t.Fatalf("Markdown review shell = %d, %v, %s", markdownShell.Code, markdownShell.Header(), markdownShell.Body)
 	}
 	markdownChild := performRequest(handler, http.MethodGet, revisionURL(markdownFirst)+"/content/", "", "", nil)
-	if markdownChild.Code != http.StatusOK || !strings.Contains(markdownChild.Header().Get("Content-Security-Policy"), "frame-ancestors 'self'") ||
+	markdownChildPolicy := markdownChild.Header().Get("Content-Security-Policy")
+	markdownChildHead := performRequest(handler, http.MethodHead, revisionURL(markdownFirst)+"/content/", "", "", nil)
+	if markdownChild.Code != http.StatusOK || !strings.Contains(markdownChildPolicy, "frame-ancestors 'self'") ||
+		!strings.Contains(markdownChildPolicy, "sandbox allow-scripts") || strings.Contains(markdownChildPolicy, "allow-same-origin") ||
 		!strings.Contains(markdownChild.Body.String(), `id="markdown-coordinate-manifest"`) ||
 		!strings.Contains(markdownChild.Body.String(), "Revision one") {
 		t.Fatalf("revision-bound Markdown child = %d, %v, %s", markdownChild.Code, markdownChild.Header(), markdownChild.Body)
+	}
+	if markdownChildHead.Code != http.StatusOK || markdownChildHead.Body.Len() != 0 ||
+		markdownChildHead.Header().Get("Content-Security-Policy") != markdownChildPolicy {
+		t.Fatalf("revision-bound Markdown HEAD = %d, %v, body length %d", markdownChildHead.Code, markdownChildHead.Header(), markdownChildHead.Body.Len())
 	}
 	markdownSecond := publish(markdownPath, string(storage.FormatMarkdown), []byte("# Revision two\n"), http.MethodPut)
 	latestMarkdownShell := performRequest(handler, http.MethodGet, markdownFirst.PublicURL, "", "", nil)

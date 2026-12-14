@@ -108,7 +108,7 @@ func (s *server) revisionContent(w http.ResponseWriter, r *http.Request) {
 		}
 		setRevisionHeaders(w, revision.Metadata, "markdown-preview-v1")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		policy := "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+		policy := "default-src 'none'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-scripts"
 		if hasPlantUML {
 			policy += "; frame-src 'self'; img-src blob:"
 		}

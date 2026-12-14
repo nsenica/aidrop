@@ -44,6 +44,8 @@
     feedbackGeneration: 0,
   };
 
+  history.replaceState({reviewShell: true, context: {...state.context}}, "", location.href);
+
   function readContext(element) {
     return {
       project: element.dataset.project || "",
@@ -55,6 +57,22 @@
       contentURL: element.dataset.contentUrl || "",
       revisionURL: element.dataset.revisionUrl || "",
     };
+  }
+
+  function contextFromHistory(value) {
+    if (!value || value.reviewShell !== true || !value.context || typeof value.context !== "object") return null;
+    const context = value.context;
+    const next = {
+      project: typeof context.project === "string" ? context.project : "",
+      artifact: typeof context.artifact === "string" ? context.artifact : "",
+      artifactId: typeof context.artifactId === "string" ? context.artifactId : "",
+      revisionId: typeof context.revisionId === "string" ? context.revisionId : "",
+      sourceSha256: typeof context.sourceSha256 === "string" ? context.sourceSha256 : "",
+      format: typeof context.format === "string" ? context.format : "",
+      contentURL: typeof context.contentURL === "string" ? context.contentURL : "",
+      revisionURL: typeof context.revisionURL === "string" ? context.revisionURL : "",
+    };
+    return next.project && next.artifact && next.artifactId && next.revisionId && next.contentURL && next.revisionURL ? next : null;
   }
 
   function operationId() {
@@ -276,7 +294,7 @@
       draftListSection.hidden = true;
       return;
     }
-    draftListSection.hidden = state.drafts.length < 2;
+    draftListSection.hidden = false;
     draftList.replaceChildren();
     for (const draft of state.drafts) {
       const button = document.createElement("button");
@@ -367,6 +385,16 @@
       anchor.markdown_source ? anchor.markdown_source.quote : anchor.markdown_rendered ? anchor.markdown_rendered.quote :
       anchor.stored_projection ? anchor.stored_projection.quote : "";
     suggestionDetails.textContent = `${details} Selected context: ${formatRevision(capturedContext)}.`;
+    confirmSelection.hidden = false;
+    suggestion.hidden = false;
+  }
+
+  function showSelectionUnavailable(reason) {
+    state.pendingAnchor = null;
+    suggestionLabel.textContent = "Selection unavailable";
+    suggestionQuote.textContent = "";
+    suggestionDetails.textContent = `${reason} Selected context: ${formatRevision(state.context)}.`;
+    confirmSelection.hidden = true;
     suggestion.hidden = false;
   }
 
@@ -380,6 +408,7 @@
   document.getElementById("dismiss-selection").addEventListener("click", () => {
     state.pendingAnchor = null;
     suggestion.hidden = true;
+    confirmSelection.hidden = false;
   });
 
   function messageAnchor(anchor) {
@@ -394,9 +423,16 @@
   }
 
   let lastMessageAt = 0;
+  let lastUnavailableAt = 0;
   window.addEventListener("message", event => {
     if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
     const now = Date.now();
+    if (event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
+      if (now - lastUnavailableAt < 80) return;
+      lastUnavailableAt = now;
+      showSelectionUnavailable("This live selection exceeds the supported 1,500-byte limit. Select a shorter range, choose text from Review trusted stored text (A), or use Comment on this revision.");
+      return;
+    }
     if (now - lastMessageAt < 80) return;
     lastMessageAt = now;
     if (event.data.type === "aidrop-review-selection") {
@@ -438,7 +474,7 @@
     document.getElementById("open-linked-artifact").disabled = true;
     try {
       const next = await fetchContext(pathname);
-      if (push) history.pushState({reviewShell: true}, "", pathname);
+      if (push) history.pushState({reviewShell: true, context: {...next}}, "", pathname);
       applyContext(next);
       state.pendingNavigation = "";
       navigationSuggestion.hidden = true;
@@ -453,6 +489,11 @@
 
   function applyContext(next) {
     state.context = next;
+    state.pendingAnchor = null;
+    suggestion.hidden = true;
+    confirmSelection.hidden = false;
+    state.pendingNavigation = "";
+    navigationSuggestion.hidden = true;
     state.projectionGeneration += 1;
     shell.dataset.project = next.project;
     shell.dataset.artifact = next.artifact;
@@ -463,7 +504,8 @@
     shell.dataset.contentUrl = next.contentURL;
     shell.dataset.revisionUrl = next.revisionURL;
     frame.title = `${next.artifact} published content`;
-    frame.src = next.contentURL;
+    frame.dataset.contentUrl = next.contentURL;
+    frame.contentWindow.location.replace(new URL(next.contentURL, location.href).href);
     document.title = `${next.artifact} · ${next.project} · AI Drop`;
     const projectLink = document.getElementById("project-link");
     if (projectLink) {
@@ -494,11 +536,17 @@
     state.pendingNavigation = "";
     navigationSuggestion.hidden = true;
   });
-  window.addEventListener("popstate", async () => {
-    const path = location.pathname;
-    if (!/^\/p\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(path)) return;
-    state.pendingNavigation = path;
-    await navigateToSuggestion(false);
+  window.addEventListener("popstate", event => {
+    const next = contextFromHistory(event.state);
+    if (!next) {
+      if (/^\/p\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(location.pathname)) {
+        setStatus("The saved revision context for this history entry is unavailable. Reopen the artifact to select its current revision.");
+      }
+      return;
+    }
+    applyContext(next);
+    setStatus(`Showing ${formatRevision(state.context)}. Existing drafts retain their original revision.`);
+    refreshFeedback();
   });
 
   async function loadProjectionFiles() {
@@ -658,9 +706,12 @@
       draft.inFlight = false;
       draft.pendingIntent = null;
       if (draft.body === intent.body) {
+        const completedDraftWasActive = state.activeDraftId === draft.id;
         state.drafts = state.drafts.filter(item => item.id !== draft.id);
-        state.activeDraftId = "";
-        retryStatus.textContent = "Comment sent.";
+        if (completedDraftWasActive) {
+          state.activeDraftId = "";
+          retryStatus.textContent = "Comment sent.";
+        }
       } else {
         draft.operationId = operationId();
         draft.notice = "The sent text was saved. Newer edits remain as a separate draft.";
@@ -670,13 +721,13 @@
       refreshFeedback();
     } catch (error) {
       draft.inFlight = false;
-      if (error instanceof TypeError || error.code === "feedback_outcome_uncertain" || error.code === "feedback_timeout" || error.code === "network_error") {
+      if (error instanceof TypeError || error.status >= 500 || error.status === 408 || error.code === "feedback_outcome_uncertain" || error.code === "feedback_timeout" || error.code === "network_error") {
         draft.pendingIntent = intent;
         draft.notice = "The result is uncertain. Retry the saved request with the same operation ID.";
       } else {
         draft.pendingIntent = null;
-        if (error.code === "idempotency_conflict") draft.operationId = operationId();
-        draft.notice = `Comment was not sent: ${error.message}`;
+        draft.operationId = operationId();
+        draft.notice = `Comment was rejected: ${error.message}`;
       }
       renderDrafts();
       renderDraft();
