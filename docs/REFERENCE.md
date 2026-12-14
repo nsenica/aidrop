@@ -196,6 +196,12 @@ Live selections over the 1,500-byte limit retire an older live suggestion and
 show a reason with shorter-selection, stored-text, and revision-comment
 fallbacks. A pending trusted stored-text selection remains available for
 confirmation while child-frame hints arrive.
+The trusted shell withholds a live HTML/ZIP suggestion while a native selection
+gesture is in progress and offers only its completed range for confirmation.
+An empty or interrupted gesture ends with an explicit fallback. Oversized
+Markdown rendered or original-source selections likewise retire an older
+suggestion and show the length limit with shorter-selection, original-source,
+and revision-comment options.
 
 The declared stored-text support is the bounded subset in
 [`HTML_PROJECTION.md`](HTML_PROJECTION.md). The browser tests exercise the Go

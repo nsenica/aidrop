@@ -645,16 +645,69 @@ document.addEventListener("click", function (event) {
 </script>`
 
 const revisionReviewBridge = `<script data-aidrop-review-bridge>
-document.addEventListener("selectionchange", function () {
+let reviewGesture = "";
+let reviewTimer;
+let lastReviewQuote = "";
+let reviewInterrupted = false;
+function reviewSelection() {
   const selection = window.getSelection();
-  if (!selection || selection.rangeCount !== 1) return;
-  const quote = selection.toString();
-  if (!quote.trim()) return;
+  const quote = selection && selection.rangeCount === 1 ? selection.toString() : "";
+  lastReviewQuote = quote;
+  if (!quote.trim()) {
+    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"empty_selection"}, "*");
+    return;
+  }
   if (new TextEncoder().encode(quote).length > 1500) {
     window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"selection_too_large"}, "*");
     return;
   }
-  window.parent.postMessage({type:"aidrop-review-selection", anchor:{type:"live_hint", live_hint:{quote:quote}}}, "*");
+  window.parent.postMessage({type:"aidrop-review-selection", terminal:true, anchor:{type:"live_hint", live_hint:{quote:quote}}}, "*");
+}
+function beginReviewSelection(kind) {
+  clearTimeout(reviewTimer);
+  reviewInterrupted = false;
+  reviewGesture = kind;
+  window.parent.postMessage({type:"aidrop-review-selection-begin"}, "*");
+}
+function completeReviewSelection(kind) {
+  if (reviewGesture !== kind) return;
+  reviewGesture = "";
+  clearTimeout(reviewTimer);
+  reviewTimer = setTimeout(reviewSelection, 0);
+}
+document.addEventListener("mousedown", function () { beginReviewSelection("mouse"); });
+document.addEventListener("touchstart", function () { beginReviewSelection("touch"); }, {passive:true});
+document.addEventListener("mouseup", function () { completeReviewSelection("mouse"); });
+document.addEventListener("touchend", function () { completeReviewSelection("touch"); });
+document.addEventListener("touchcancel", function () {
+  if (reviewGesture) {
+    reviewGesture = "";
+    reviewInterrupted = true;
+    clearTimeout(reviewTimer);
+    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"interrupted_selection"}, "*");
+  }
+});
+document.addEventListener("keydown", function (event) {
+  const rangeKey = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key);
+  if ((event.shiftKey && rangeKey) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) beginReviewSelection("keyboard");
+});
+document.addEventListener("keyup", function () { completeReviewSelection("keyboard"); });
+window.addEventListener("blur", function () {
+  if (reviewGesture) {
+    reviewGesture = "";
+    reviewInterrupted = true;
+    clearTimeout(reviewTimer);
+    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"interrupted_selection"}, "*");
+  }
+});
+document.addEventListener("selectionchange", function () {
+  if (reviewGesture || reviewInterrupted) return;
+  clearTimeout(reviewTimer);
+  const selection = window.getSelection();
+  const quote = selection && selection.rangeCount === 1 ? selection.toString() : "";
+  if (quote === lastReviewQuote) return;
+  window.parent.postMessage({type:"aidrop-review-selection-begin"}, "*");
+  reviewTimer = setTimeout(reviewSelection, 80);
 });
 document.addEventListener("click", function (event) {
   if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

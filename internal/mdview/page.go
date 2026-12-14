@@ -410,6 +410,10 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
         }
         const result = adapter.captureRendered(selection.getRangeAt(0));
         if (result.selection) {
+          if (new TextEncoder().encode(result.selection.quote).length > 1500) {
+            showFallback({reason:"selection_too_large", next:"source_pane"}, terminal);
+            return;
+          }
           status.hidden = true;
           openSource.hidden = true;
           send({type:"markdown_rendered", markdown_rendered:result.selection}, terminal);
@@ -420,6 +424,10 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
       const captureSource = terminal => {
         const result = adapter.captureSource();
         if (result.selection) {
+          if (new TextEncoder().encode(result.selection.quote).length > 1500) {
+            showFallback({reason:"selection_too_large", next:"revision_only"}, terminal);
+            return;
+          }
           status.hidden = true;
           openSource.hidden = true;
           send({type:"markdown_source", markdown_source:result.selection}, terminal);
@@ -439,6 +447,8 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
       };
       article.addEventListener("mousedown", () => begin("rendered"));
       source.addEventListener("mousedown", () => begin("source"));
+      article.addEventListener("touchstart", () => begin("rendered"), {passive:true});
+      source.addEventListener("touchstart", () => begin("source"), {passive:true});
       for (const [element, surface] of [[article, "rendered"], [source, "source"]]) {
         element.addEventListener("keydown", event => {
           const rangeKey = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key);
@@ -447,6 +457,13 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
         element.addEventListener("keyup", complete);
       }
       document.addEventListener("mouseup", complete);
+      document.addEventListener("touchend", complete);
+      document.addEventListener("touchcancel", () => {
+        if (gesture) {
+          gesture = "";
+          showFallback({reason:"interrupted_selection", next:"source_pane"}, true);
+        }
+      });
       window.addEventListener("blur", () => {
         if (gesture) {
           gesture = "";
@@ -454,7 +471,7 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
         }
       });
       document.addEventListener("selectionchange", () => {
-        if (!gesture) rendered(false);
+        if (!gesture && document.activeElement !== source) rendered(true);
       });
       source.addEventListener("select", () => {
         if (!gesture) captureSource(true);

@@ -516,12 +516,9 @@
     return null;
   }
 
-  let lastMessageAt = 0;
-  let lastUnavailableAt = 0;
   window.addEventListener("message", event => {
     if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
-    const now = Date.now();
-    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-begin") {
+    if (event.data.type === "aidrop-review-selection-begin") {
       if (!hasTrustedStoredSelection()) showSelectionUnavailable("Selection in progress. Complete it to review the new context, or comment on the revision.");
       return;
     }
@@ -530,21 +527,30 @@
       if (!hasTrustedStoredSelection()) showSelectionUnavailable(`The Markdown selection is unavailable (${event.data.reason}). Choose original source or comment on the revision.`);
       return;
     }
-    if (event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
-      if (now - lastUnavailableAt < 80) return;
-      lastUnavailableAt = now;
-      if (hasTrustedStoredSelection()) return;
-      showSelectionUnavailable("This live selection exceeds the supported 1,500-byte limit. Select a shorter range, choose text from Review trusted stored text (A), or use Comment on this revision.");
+    if ((state.context.format === "text/html" || state.context.format === "application/zip") &&
+        event.data.type === "aidrop-review-selection-unavailable" &&
+        ["empty_selection", "interrupted_selection"].includes(event.data.reason)) {
+      if (!hasTrustedStoredSelection()) showSelectionUnavailable("The live selection did not complete. Select text again, choose trusted stored text (A), or comment on this revision.");
       return;
     }
-    if (!(state.context.format === "text/markdown" && event.data.terminal === true)) {
-      if (now - lastMessageAt < 80) return;
-      lastMessageAt = now;
+    if (event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
+      if (hasTrustedStoredSelection()) return;
+      showSelectionUnavailable(state.context.format === "text/markdown"
+        ? "This Markdown selection exceeds the supported 1,500-byte limit. Select a shorter range, open the original source for a rendered selection, or comment on this revision."
+        : "This live selection exceeds the supported 1,500-byte limit. Select a shorter range, choose text from Review trusted stored text (A), or use Comment on this revision.");
+      return;
     }
     if (event.data.type === "aidrop-review-selection") {
       const anchor = messageAnchor(event.data.anchor);
-      if (!anchor) return;
       if (hasTrustedStoredSelection()) return;
+      if (!anchor) {
+        const quote = event.data.anchor?.markdown_source?.quote ?? event.data.anchor?.markdown_rendered?.quote;
+        if (state.context.format === "text/markdown" && event.data.terminal === true &&
+            typeof quote === "string" && new TextEncoder().encode(quote).length > 1500) {
+          showSelectionUnavailable("This Markdown selection exceeds the supported 1,500-byte limit. Select a shorter range, open the original source for a rendered selection, or comment on this revision.");
+        }
+        return;
+      }
       const label = anchor.type === "live_hint" ? "Unverified live selection (hint only)" :
         anchor.type === "markdown_source" ? "Original Markdown source (server checks exact bytes)" :
         "Rendered Markdown selection (server checks the mapping)";
