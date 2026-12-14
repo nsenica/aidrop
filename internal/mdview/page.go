@@ -441,7 +441,8 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
       source.addEventListener("mousedown", () => begin("source"));
       for (const [element, surface] of [[article, "rendered"], [source, "source"]]) {
         element.addEventListener("keydown", event => {
-          if (event.shiftKey || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) begin(surface);
+          const rangeKey = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key);
+          if ((event.shiftKey && rangeKey) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) begin(surface);
         });
         element.addEventListener("keyup", complete);
       }

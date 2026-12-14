@@ -748,7 +748,8 @@
       });
       selectionArea.addEventListener("touchstart", () => beginProjectionSelection(selectionArea), {passive: true});
       selectionArea.addEventListener("keydown", event => {
-        if (event.shiftKey || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) beginProjectionSelection(selectionArea);
+        const rangeKey = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key);
+        if ((event.shiftKey && rangeKey) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) beginProjectionSelection(selectionArea);
       });
       selectionArea.addEventListener("keyup", () => {
         if (state.projectionGesture?.area === selectionArea) completeProjectionSelection();

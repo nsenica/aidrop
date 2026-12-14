@@ -164,6 +164,8 @@ service-generated stored text. Its UI shows that file path, digest, mapping
 version, coordinate units, and pinned revision separately from the live page.
 The text appears in a read-only text pane that supports mouse and keyboard
 selection within one supported text block.
+Keyboard focus navigation preserves a pending source selection so the reviewer
+can reach trusted confirmation without reselecting it.
 Changing or reloading the stored file, or completing an unsupported replacement
 selection even when the pointer leaves the text pane, clears an unconfirmed
 stored-text suggestion. An unsupported Markdown replacement likewise retires

@@ -92,6 +92,14 @@ async function feedbackSnapshot(request, artifact, revisionId) {
   return { summary, threads };
 }
 
+async function reachWithKeyboard(page, target, key = 'Tab') {
+  for (let step = 0; step < 80; step += 1) {
+    if (await target.evaluate(element => element.ownerDocument.activeElement === element)) return;
+    await page.keyboard.press(key);
+  }
+  throw new Error(`Could not reach ${target} with ${key}`);
+}
+
 async function draftPresentation(page) {
   return {
     body: await page.locator('#comment-body').inputValue(),
@@ -1324,6 +1332,87 @@ test('stored projection can be selected and confirmed with keyboard input', asyn
   expect(saved.threads[0].thread.context.anchor).toMatchObject({
     type: 'stored_projection',
     stored_projection: { file_path: 'index.html', quote: 'Keyboard source quote.' },
+  });
+});
+
+test('stored ZIP selection survives keyboard focus transfer through Send', async ({ page, request }) => {
+  const quote = 'Keyboard stored quote.';
+  const body = 'Stored source keyboard review.';
+  const identity = await publish(request, 'keyboard-stored-transfer', 'POST', {
+    'index.html': `<!doctype html><html><body><p>${quote}</p></body></html>`,
+  });
+  await page.goto(latest('keyboard-stored-transfer'));
+  await reachWithKeyboard(page, page.getByRole('button', { name: 'Comments' }));
+  await page.keyboard.press('Enter');
+  const summary = page.locator('#stored-source summary');
+  await reachWithKeyboard(page, summary);
+  await page.keyboard.press('Enter');
+  const source = page.getByRole('textbox', { name: 'Read-only stored text from index.html' });
+  await expect(source).toBeVisible();
+  await reachWithKeyboard(page, source);
+  await page.keyboard.press('Control+Home');
+  await page.keyboard.press('Shift+End');
+  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  await page.keyboard.press('Shift+Tab');
+  await expect(source).not.toBeFocused();
+  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  const confirm = page.getByRole('button', { name: 'Use this selection' });
+  await expect(confirm).toBeVisible();
+  await reachWithKeyboard(page, confirm, 'Shift+Tab');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#draft-origin')).toContainText('index.html');
+  const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+  await reachWithKeyboard(page, composer);
+  await page.keyboard.type(body);
+  await reachWithKeyboard(page, page.getByRole('button', { name: 'Send' }));
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+
+  const saved = await feedbackSnapshot(request, 'keyboard-stored-transfer', identity.revision_id);
+  expect(saved.threads).toHaveLength(1);
+  expect(saved.threads[0].comments[0].body).toBe(body);
+  expect(saved.threads[0].thread.revision_id).toBe(identity.revision_id);
+  expect(saved.threads[0].thread.context.anchor).toMatchObject({
+    type: 'stored_projection', stored_projection: { file_path: 'index.html', quote },
+  });
+});
+
+test('Markdown source selection survives keyboard focus transfer through Send', async ({ page, request }) => {
+  const quote = 'Keyboard Markdown source.';
+  const body = 'Markdown source keyboard review.';
+  const identity = await publishMarkdown(request, 'keyboard-markdown-transfer', quote);
+  await page.goto(latest('keyboard-markdown-transfer'));
+  await reachWithKeyboard(page, page.getByRole('button', { name: 'Comments' }));
+  await page.keyboard.press('Enter');
+  const frame = page.frameLocator('#artifact-frame');
+  const summary = frame.getByText('View original Markdown source');
+  await reachWithKeyboard(page, summary);
+  await page.keyboard.press('Enter');
+  const source = frame.getByRole('textbox', { name: 'Original Markdown source' });
+  await reachWithKeyboard(page, source);
+  await page.keyboard.press('Control+a');
+  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  await page.keyboard.press('Shift+Tab');
+  await expect(source).not.toBeFocused();
+  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  const confirm = page.getByRole('button', { name: 'Use this selection' });
+  await expect(confirm).toBeVisible();
+  await reachWithKeyboard(page, confirm, 'Shift+Tab');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#draft-origin')).toContainText('Markdown source selection');
+  const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+  await reachWithKeyboard(page, composer);
+  await page.keyboard.type(body);
+  await reachWithKeyboard(page, page.getByRole('button', { name: 'Send' }));
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+
+  const saved = await feedbackSnapshot(request, 'keyboard-markdown-transfer', identity.revision_id);
+  expect(saved.threads).toHaveLength(1);
+  expect(saved.threads[0].comments[0].body).toBe(body);
+  expect(saved.threads[0].thread.revision_id).toBe(identity.revision_id);
+  expect(saved.threads[0].thread.context.anchor).toMatchObject({
+    type: 'markdown_source', markdown_source: { quote, start_byte: 0, end_byte: Buffer.byteLength(quote) },
   });
 });
 
