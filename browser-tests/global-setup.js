@@ -7,6 +7,8 @@ const repoRoot = path.resolve(__dirname, '..');
 const port = Number(process.env.AIDROP_TEST_PORT || 17420);
 const baseURL = `http://127.0.0.1:${port}`;
 const token = process.env.AIDROP_TEST_TOKEN || 'aidrop-browser-suite-token';
+const runtimeRoot = process.env.AIDROP_TEST_RUNTIME_DIR || os.tmpdir();
+const artifactDir = process.env.AIDROP_TEST_ARTIFACTS_DIR || path.join(__dirname, 'test-results');
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -57,7 +59,9 @@ async function waitForHealth(service, stderr) {
 }
 
 async function globalSetup() {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aidrop-browser-suite-'));
+  fs.mkdirSync(runtimeRoot, { recursive: true });
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const tempRoot = fs.mkdtempSync(path.join(runtimeRoot, 'aidrop-browser-suite-'));
   const binaryPath = path.join(tempRoot, 'aidrop');
   const dataDir = process.env.AIDROP_TEST_DATA_DIR || path.join(tempRoot, 'data');
   const stderr = [];
@@ -89,6 +93,7 @@ async function globalSetup() {
 
   process.env.AIDROP_TEST_BASE_URL = baseURL;
   process.env.AIDROP_TEST_TOKEN = token;
+  process.env.AIDROP_TEST_DATA_DIR = dataDir;
   console.log(`AI Drop browser service ready at ${baseURL} with isolated storage`);
 
   return async () => {

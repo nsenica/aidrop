@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +74,130 @@ func TestLegacyEmbeddedContentErrorsWithV2Storage(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("notes/", "route not found")
+}
+
+func TestSharedReviewShellPinsMarkdownAndServesStoredText(t *testing.T) {
+	root := t.TempDir()
+	repository, err := storage.OpenV2(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := repository.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	handler := NewHandler(config.Config{BearerToken: "review-test-token"}, repository)
+
+	publish := func(path, contentType string, body []byte, method string) storage.Metadata {
+		t.Helper()
+		response := performRequest(handler, method, path, "review-test-token", contentType, body)
+		wantStatus := http.StatusCreated
+		if method == http.MethodPut {
+			wantStatus = http.StatusOK
+		}
+		var metadata storage.Metadata
+		if response.Code != wantStatus || json.Unmarshal(response.Body.Bytes(), &metadata) != nil || metadata.RevisionID == "" {
+			t.Fatalf("%s %s = %d, %s", method, path, response.Code, response.Body)
+		}
+		return metadata
+	}
+	markdownPath := "/api/v1/projects/demo/artifacts/notes"
+	markdownFirst := publish(markdownPath, string(storage.FormatMarkdown), []byte("# Revision one\n\nCafé is ready.\n"), http.MethodPost)
+	markdownShell := performRequest(handler, http.MethodGet, markdownFirst.PublicURL, "", "", nil)
+	if markdownShell.Code != http.StatusOK || !strings.Contains(markdownShell.Body.String(), `data-revision-id="`+markdownFirst.RevisionID+`"`) ||
+		!strings.Contains(markdownShell.Body.String(), `src="`+revisionURL(markdownFirst)+`/content/"`) ||
+		!strings.Contains(markdownShell.Body.String(), `sandbox="allow-scripts"`) ||
+		!strings.Contains(markdownShell.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("Markdown review shell = %d, %v, %s", markdownShell.Code, markdownShell.Header(), markdownShell.Body)
+	}
+	markdownChild := performRequest(handler, http.MethodGet, revisionURL(markdownFirst)+"/content/", "", "", nil)
+	if markdownChild.Code != http.StatusOK || !strings.Contains(markdownChild.Header().Get("Content-Security-Policy"), "frame-ancestors 'self'") ||
+		!strings.Contains(markdownChild.Body.String(), `id="markdown-coordinate-manifest"`) ||
+		!strings.Contains(markdownChild.Body.String(), "Revision one") {
+		t.Fatalf("revision-bound Markdown child = %d, %v, %s", markdownChild.Code, markdownChild.Header(), markdownChild.Body)
+	}
+	markdownSecond := publish(markdownPath, string(storage.FormatMarkdown), []byte("# Revision two\n"), http.MethodPut)
+	latestMarkdownShell := performRequest(handler, http.MethodGet, markdownFirst.PublicURL, "", "", nil)
+	oldMarkdownChild := performRequest(handler, http.MethodGet, revisionURL(markdownFirst)+"/content/", "", "", nil)
+	if latestMarkdownShell.Code != http.StatusOK || !strings.Contains(latestMarkdownShell.Body.String(), `data-revision-id="`+markdownSecond.RevisionID+`"`) ||
+		oldMarkdownChild.Code != http.StatusOK || !strings.Contains(oldMarkdownChild.Body.String(), "Revision one") || strings.Contains(oldMarkdownChild.Body.String(), "Revision two") {
+		t.Fatalf("Markdown shell did not select latest while preserving old revision: shell=%d old=%d", latestMarkdownShell.Code, oldMarkdownChild.Code)
+	}
+
+	const sitePath = "/api/v1/projects/demo/artifacts/site"
+	firstHTML := []byte(`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'"></head><body><h1>Stored heading</h1><p>Stored café text.</p><script>do not import this</script></body></html>`)
+	firstZIP := makeTestZIP(t, map[string][]byte{
+		"index.html":         firstHTML,
+		"nested/review.html": []byte(`<p>Another independently chosen file.</p>`),
+	})
+	first := publish(sitePath, string(storage.FormatZIP), firstZIP, http.MethodPost)
+	firstShell := performRequest(handler, http.MethodGet, first.PublicURL, "", "", nil)
+	if firstShell.Code != http.StatusOK || !strings.Contains(firstShell.Body.String(), `data-artifact-id="`+first.ArtifactID+`"`) ||
+		!strings.Contains(firstShell.Body.String(), `data-revision-id="`+first.RevisionID+`"`) ||
+		!strings.Contains(firstShell.Body.String(), `src="`+revisionURL(first)+`/content/"`) ||
+		!strings.Contains(firstShell.Body.String(), `sandbox="allow-scripts"`) {
+		t.Fatalf("ZIP review shell = %d, %v, %s", firstShell.Code, firstShell.Header(), firstShell.Body)
+	}
+	child := performRequest(handler, http.MethodGet, revisionURL(first)+"/content/", "", "", nil)
+	if child.Code != http.StatusOK || child.Header().Get("Content-Security-Policy") != "sandbox allow-scripts; base-uri 'none'" ||
+		!strings.Contains(child.Body.String(), `data-aidrop-review-bridge`) ||
+		!strings.Contains(child.Body.String(), `content="default-src 'none'; script-src 'none'"`) {
+		t.Fatalf("ZIP child policy or publisher CSP changed: %d, %v, %s", child.Code, child.Header(), child.Body)
+	}
+	list := performRequest(handler, http.MethodGet, revisionURL(first)+"/review/stored-projection-v1", "", "", nil)
+	var files storage.HTMLFilePage
+	if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &files) != nil || len(files.Files) != 2 || files.Files[0].Path != "index.html" ||
+		list.Header().Get("X-AI-Drop-Revision-ID") != first.RevisionID || list.Header().Get("X-AI-Drop-Representation") != "stored-projection-v1" ||
+		list.Header().Get("X-Content-Type-Options") != "nosniff" || list.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("stored file list = %d, %v, %s, %+v", list.Code, list.Header(), list.Body, files)
+	}
+	projectionPath := revisionURL(first) + "/review/stored-projection-v1?file_path=index.html"
+	projection := performRequest(handler, http.MethodGet, projectionPath, "", "", nil)
+	var stored struct {
+		ArtifactID string `json:"artifact_id"`
+		RevisionID string `json:"revision_id"`
+		Path       string `json:"file_path"`
+		SHA256     string `json:"file_sha256"`
+		Version    string `json:"mapping_version"`
+		Units      string `json:"units"`
+		Blocks     []struct {
+			Text string `json:"text"`
+		} `json:"blocks"`
+	}
+	if projection.Code != http.StatusOK || json.Unmarshal(projection.Body.Bytes(), &stored) != nil ||
+		stored.ArtifactID != first.ArtifactID || stored.RevisionID != first.RevisionID || stored.Path != "index.html" ||
+		stored.SHA256 == "" || stored.Version == "" || stored.Units == "" || len(stored.Blocks) != 2 ||
+		stored.Blocks[0].Text != "Stored heading" || stored.Blocks[1].Text != "Stored café text." ||
+		strings.Contains(projection.Body.String(), "do not import this") || strings.Contains(projection.Body.String(), "<p>") {
+		t.Fatalf("stored projection contains wrong provenance or source material: %d, %s, %+v", projection.Code, projection.Body, stored)
+	}
+	if response := performRequest(handler, http.MethodGet, revisionURL(first)+"/review/stored-projection-v1?file_path=missing.html", "", "", nil); response.Code != http.StatusNotFound {
+		t.Errorf("missing stored file status = %d, %s", response.Code, response.Body)
+	}
+	if response := performRequest(handler, http.MethodGet, revisionURL(first)+"/review/stored-projection-v1?file_path=index.html&after=index.html", "", "", nil); response.Code != http.StatusBadRequest {
+		t.Errorf("ambiguous stored file query status = %d, %s", response.Code, response.Body)
+	}
+	if response := performRequest(handler, http.MethodGet, revisionURL(markdownFirst)+"/review/stored-projection-v1", "", "", nil); response.Code != http.StatusUnprocessableEntity {
+		t.Errorf("Markdown stored projection status = %d, %s", response.Code, response.Body)
+	}
+
+	secondZIP := makeTestZIP(t, map[string][]byte{"index.html": []byte(`<p>Second revision.</p>`)})
+	second := publish(sitePath, string(storage.FormatZIP), secondZIP, http.MethodPut)
+	latestShell := performRequest(handler, http.MethodGet, first.PublicURL, "", "", nil)
+	oldProjection := performRequest(handler, http.MethodGet, projectionPath, "", "", nil)
+	if latestShell.Code != http.StatusOK || !strings.Contains(latestShell.Body.String(), `data-revision-id="`+second.RevisionID+`"`) ||
+		oldProjection.Code != http.StatusOK || !strings.Contains(oldProjection.Body.String(), "Stored café text.") ||
+		strings.Contains(oldProjection.Body.String(), "Second revision.") {
+		t.Fatalf("pinned shell or stored projection drifted after update: latest=%d old=%d", latestShell.Code, oldProjection.Code)
+	}
+	if err := os.Remove(filepath.Join(root, "v2", "projects", "demo", "site", "revisions", first.RevisionID, "site", "index.html")); err != nil {
+		t.Fatal(err)
+	}
+	missingOriginal := performRequest(handler, http.MethodGet, projectionPath, "", "", nil)
+	if missingOriginal.Code != http.StatusServiceUnavailable || !strings.Contains(missingOriginal.Body.String(), "stored_projection_unavailable") {
+		t.Errorf("missing stored original returned %d, %s", missingOriginal.Code, missingOriginal.Body)
+	}
 }
 
 func TestRESTAdaptersWithV2Storage(t *testing.T) {

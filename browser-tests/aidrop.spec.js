@@ -14,6 +14,7 @@ test.describe.configure({ mode: 'serial' });
 
 const baseURL = process.env.AIDROP_TEST_BASE_URL || 'http://127.0.0.1:17420';
 const token = process.env.AIDROP_TEST_TOKEN || 'aidrop-browser-suite-token';
+const evidenceDir = process.env.AIDROP_TEST_ARTIFACTS_DIR || path.join(__dirname, 'test-results');
 const documentFixtures = [
   { pathname: 'images/active.svg', label: 'SVG', root: 'svg', safeTitle: 'safe SVG', scriptTitle: 'svg-script-ran', parentMarker: 'svgTouched' },
   { pathname: 'documents/page.xhtml', label: 'XHTML', root: 'html', safeTitle: 'safe XHTML', scriptTitle: 'xhtml-script-ran', parentMarker: 'xhtmlTouched' },
@@ -23,7 +24,7 @@ let fixture;
 let browserEvidence;
 
 function writeBrowserEvidence() {
-  fs.writeFileSync(path.join(__dirname, 'test-results', 'browser-evidence.json'), `${JSON.stringify(browserEvidence, null, 2)}\n`);
+  fs.writeFileSync(path.join(evidenceDir, 'browser-evidence.json'), `${JSON.stringify(browserEvidence, null, 2)}\n`);
 }
 
 async function recordLocationOrigin(label, pageOrFrame) {
@@ -180,7 +181,7 @@ test.beforeAll(async ({ browser }) => {
       nativeXMLInertnessControl: null,
     },
   };
-  fs.mkdirSync(path.join(__dirname, 'test-results'), { recursive: true });
+  fs.mkdirSync(evidenceDir, { recursive: true });
   writeBrowserEvidence();
   console.log(`AI Drop browser evidence: Chromium ${browserVersion}; unavailable engines: Firefox, WebKit`);
 });
@@ -445,9 +446,13 @@ test('supported HTML and ZIP behavior remains usable while isolated', async ({ p
   await page.goto(`${baseURL}/p/${PROJECT}/${ZIP_ARTIFACT}/`);
   frame = await artifactFrame(page);
   const beforeCrossArtifact = page.url();
+  await page.getByRole('button', { name: 'Comments' }).click();
   await frame.locator('#cross-link').click();
-  await page.waitForURL(`${baseURL}/p/${PROJECT}/${HTML_ARTIFACT}/`);
-  assert.notEqual(page.url(), beforeCrossArtifact, 'user-activated cross-artifact link navigates the trusted shell');
+  await expect(page.getByText('Linked artifact suggestion')).toBeVisible();
+  assert.equal(page.url(), beforeCrossArtifact, 'a child link cannot replace the trusted shell');
+  await page.getByRole('button', { name: 'Open linked artifact' }).click();
+  await expect(page.locator('#review-shell')).toHaveAttribute('data-artifact', HTML_ARTIFACT);
+  assert.notEqual(page.url(), beforeCrossArtifact, 'trusted shell confirmation opens the linked artifact');
 
   await page.goto(`${baseURL}/p/${PROJECT}/${ZIP_ARTIFACT}/`);
   frame = await artifactFrame(page);
@@ -472,8 +477,9 @@ test('local Mermaid and PlantUML previews render without remote requests', async
     }
   });
   await page.goto(`${baseURL}/p/${PROJECT}/${MARKDOWN_ARTIFACT}/`);
-  await expect(page.locator('.mermaid-diagram svg')).toBeVisible({ timeout: 30_000 });
-  await expect(page.locator('.plantuml-diagram img[alt="PlantUML diagram"]')).toBeVisible({ timeout: 30_000 });
+  const markdownFrame = page.frameLocator('#artifact-frame');
+  await expect(markdownFrame.locator('.mermaid-diagram svg')).toBeVisible({ timeout: 30_000 });
+  await expect(markdownFrame.locator('.plantuml-diagram img[alt="PlantUML diagram"]')).toBeVisible({ timeout: 30_000 });
   assert.deepEqual(externalRequests, [], `diagram rendering made remote requests: ${externalRequests.join(', ')}`);
 });
 

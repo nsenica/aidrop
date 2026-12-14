@@ -1,0 +1,694 @@
+(() => {
+  "use strict";
+
+  const shell = document.getElementById("review-shell");
+  if (!shell) return;
+
+  const frame = document.getElementById("artifact-frame");
+  const panel = document.getElementById("comments-panel");
+  const toggle = document.getElementById("comments-toggle");
+  const status = document.getElementById("panel-status");
+  const suggestion = document.getElementById("selection-suggestion");
+  const suggestionLabel = document.getElementById("selection-label");
+  const suggestionQuote = document.getElementById("selection-quote");
+  const suggestionDetails = document.getElementById("selection-details");
+  const confirmSelection = document.getElementById("confirm-selection");
+  const threadList = document.getElementById("thread-list");
+  const threadDetail = document.getElementById("thread-detail");
+  const commentList = document.getElementById("comment-list");
+  const draftSection = document.getElementById("draft-section");
+  const draftBody = document.getElementById("comment-body");
+  const draftOrigin = document.getElementById("draft-origin");
+  const sendButton = document.getElementById("send-comment");
+  const retryStatus = document.getElementById("retry-status");
+  const draftListSection = document.getElementById("draft-list-section");
+  const draftList = document.getElementById("draft-list");
+  const navigationSuggestion = document.getElementById("navigation-suggestion");
+  const navigationLabel = document.getElementById("navigation-label");
+  const sourceDetails = document.getElementById("stored-source");
+  const sourceFile = document.getElementById("source-file");
+  const projectionText = document.getElementById("projection-text");
+  const projectionMeta = document.getElementById("projection-meta");
+
+  const state = {
+    context: readContext(shell),
+    drafts: [],
+    activeDraftId: "",
+    pendingAnchor: null,
+    pendingNavigation: "",
+    projection: null,
+    selectedThread: null,
+    projectionFilesLoaded: false,
+    projectionAfter: null,
+    projectionGeneration: 0,
+    feedbackGeneration: 0,
+  };
+
+  function readContext(element) {
+    return {
+      project: element.dataset.project || "",
+      artifact: element.dataset.artifact || "",
+      artifactId: element.dataset.artifactId || "",
+      revisionId: element.dataset.revisionId || "",
+      sourceSha256: element.dataset.sourceSha256 || "",
+      format: element.dataset.format || "",
+      contentURL: element.dataset.contentUrl || "",
+      revisionURL: element.dataset.revisionUrl || "",
+    };
+  }
+
+  function operationId() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return [...bytes].map(value => value.toString(16).padStart(2, "0")).join("");
+  }
+
+  function randomParticipantId() {
+    try { return operationId(); } catch (_) { return ""; }
+  }
+
+  function readProfile() {
+    const fallback = {authorName: "", authorKind: "unknown", authorId: randomParticipantId()};
+    try {
+      const saved = JSON.parse(localStorage.getItem("aidrop.review.profile.v1") || "null");
+      if (!saved || typeof saved !== "object") return fallback;
+      return {
+        authorName: typeof saved.authorName === "string" && saved.authorName.length <= 128 ? saved.authorName : "",
+        authorKind: ["human", "agent", "unknown"].includes(saved.authorKind) ? saved.authorKind : "unknown",
+        authorId: typeof saved.authorId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(saved.authorId) ? saved.authorId : fallback.authorId,
+      };
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  let profile = readProfile();
+  const authorName = document.getElementById("author-name");
+  const authorKind = document.getElementById("author-kind");
+  const authorId = document.getElementById("author-id");
+  authorName.value = profile.authorName;
+  authorKind.value = profile.authorKind;
+  authorId.value = profile.authorId || "Not available";
+
+  function saveProfile() {
+    profile = {authorName: authorName.value, authorKind: authorKind.value, authorId: authorId.value === "Not available" ? "" : authorId.value};
+    try { localStorage.setItem("aidrop.review.profile.v1", JSON.stringify(profile)); } catch (_) {}
+  }
+
+  authorName.addEventListener("change", saveProfile);
+  authorKind.addEventListener("change", saveProfile);
+
+  function setStatus(message) {
+    status.textContent = message;
+  }
+
+  function apiBase(context = state.context) {
+    return `/_aidrop/review/projects/${encodeURIComponent(context.project)}/artifacts/${encodeURIComponent(context.artifact)}`;
+  }
+
+  function restBase(context = state.context) {
+    return `/api/v1/review/projects/${encodeURIComponent(context.project)}/artifacts/${encodeURIComponent(context.artifact)}`;
+  }
+
+  async function readJSON(url, options = {}) {
+    const response = await fetch(url, {credentials: "omit", cache: "no-store", ...options});
+    let payload = null;
+    try { payload = await response.json(); } catch (_) {}
+    if (!response.ok) {
+      const error = new Error(payload && payload.message ? payload.message : `Request failed (${response.status})`);
+      error.code = payload && payload.code ? payload.code : "http_error";
+      error.status = response.status;
+      throw error;
+    }
+    return payload;
+  }
+
+  function openPanel() {
+    panel.hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    document.getElementById("close-panel").focus();
+    refreshFeedback();
+    if (sourceDetails && state.context.format !== "text/markdown") loadProjectionFiles();
+  }
+
+  function closePanel() {
+    panel.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.focus();
+  }
+
+  toggle.addEventListener("click", () => panel.hidden ? openPanel() : closePanel());
+  document.getElementById("close-panel").addEventListener("click", closePanel);
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !panel.hidden) closePanel();
+  });
+
+  function threadLabel(thread) {
+    const anchor = thread.context && thread.context.anchor ? thread.context.anchor : {type: "revision_only"};
+    if (anchor.type === "stored_projection") return `Stored source · ${anchor.stored_projection.file_path || "standalone HTML"}`;
+    if (anchor.type === "live_hint") return "Unverified live hint";
+    if (anchor.type === "markdown_source") return "Markdown source selection";
+    if (anchor.type === "markdown_rendered") return "Rendered Markdown selection";
+    return "Revision comment";
+  }
+
+  function formatRevision(context) {
+    return `${context.project}/${context.artifact} · ${context.revisionId.slice(0, 12)}`;
+  }
+
+  function sameRevision(left, right) {
+    return left && right && left.artifactId === right.artifactId && left.revisionId === right.revisionId;
+  }
+
+  async function refreshFeedback(context = state.context) {
+    if (panel.hidden) return;
+    const generation = ++state.feedbackGeneration;
+    const selected = {...context};
+    threadList.replaceChildren();
+    document.getElementById("revision-summary").textContent = `Comments and drafts stay on ${formatRevision(selected)}.`;
+    setStatus("Loading comments…");
+    const query = `?revision_id=${encodeURIComponent(selected.revisionId)}&limit=50`;
+    try {
+      const [summary, page] = await Promise.all([
+        readJSON(`${restBase(selected)}/summary?revision_id=${encodeURIComponent(selected.revisionId)}`),
+        readJSON(`${restBase(selected)}/threads${query}`),
+      ]);
+      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      document.getElementById("revision-summary").textContent = `${summary.thread_count} threads · ${summary.comment_count} comments on ${formatRevision(state.context)}.`;
+      for (const item of page.threads || []) addThreadButton(item);
+      setStatus((page.threads || []).length ? "Comments are shown as plain text." : "No comments on this revision yet.");
+    } catch (error) {
+      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      setStatus(`Comments could not be loaded: ${error.message}`);
+    }
+    renderDrafts();
+  }
+
+  function addThreadButton(item) {
+    const thread = item.thread;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "thread-button";
+    const label = document.createElement("span");
+    label.textContent = threadLabel(thread);
+    const meta = document.createElement("small");
+    meta.textContent = `${thread.state} · ${item.comment_count} comments`;
+    button.append(label, meta);
+    button.addEventListener("click", () => openThread(thread));
+    threadList.append(button);
+  }
+
+  async function openThread(thread) {
+    state.selectedThread = thread;
+    const selected = {...state.context};
+    const generation = state.feedbackGeneration;
+    document.getElementById("thread-title").textContent = `${threadLabel(thread)} · ${thread.state}`;
+    threadDetail.hidden = false;
+    commentList.replaceChildren();
+    const query = `?revision_id=${encodeURIComponent(thread.revision_id)}&limit=50`;
+    try {
+      const page = await readJSON(`${restBase(selected)}/threads/${encodeURIComponent(thread.thread_id)}/comments${query}`);
+      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
+      for (const item of page.comments || []) addComment(item);
+    } catch (error) {
+      if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      const message = document.createElement("p");
+      message.textContent = `Comments could not be loaded: ${error.message}`;
+      commentList.append(message);
+    }
+  }
+
+  function addComment(item) {
+    const card = document.createElement("article");
+    card.className = "comment-card";
+    const header = document.createElement("header");
+    const name = document.createElement("span");
+    name.textContent = `${item.author_name || "Anonymous"} · ${item.author_kind || "unknown"}`;
+    const channel = document.createElement("span");
+    channel.textContent = item.submission_channel || "";
+    const body = document.createElement("p");
+    body.textContent = item.body || "";
+    header.append(name, channel);
+    card.append(header, body);
+    commentList.append(card);
+  }
+
+  function captureAuthor() {
+    saveProfile();
+    return {author_id: profile.authorId, author_name: profile.authorName, author_kind: profile.authorKind};
+  }
+
+  function startDraft(anchor, mode = "create", thread = null, capturedContext = null) {
+    let id;
+    try { id = operationId(); } catch (_) {
+      setStatus("This browser cannot create a secure operation ID, so sending is unavailable.");
+      return;
+    }
+    const context = capturedContext ? {...capturedContext} : thread ? {
+      project: state.context.project, artifact: state.context.artifact,
+      artifactId: thread.artifact_id || state.context.artifactId, revisionId: thread.revision_id,
+      sourceSha256: state.context.sourceSha256, format: state.context.format,
+      contentURL: state.context.contentURL, revisionURL: state.context.revisionURL,
+    } : {...state.context};
+    const draft = {
+      id,
+      operationId: id,
+      mode,
+      threadId: thread ? thread.thread_id : "",
+      context,
+      anchor: anchor || {type: "revision_only"},
+      author: captureAuthor(),
+      body: "",
+      notice: "",
+      pendingIntent: null,
+      inFlight: false,
+    };
+    state.drafts.push(draft);
+    state.activeDraftId = draft.id;
+    threadDetail.hidden = mode !== "reply";
+    renderDrafts();
+    renderDraft();
+    draftBody.focus();
+  }
+
+  function renderDrafts() {
+    if (!state.drafts.length) {
+      draftListSection.hidden = true;
+      return;
+    }
+    draftListSection.hidden = state.drafts.length < 2;
+    draftList.replaceChildren();
+    for (const draft of state.drafts) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "draft-button";
+      const label = document.createElement("span");
+      label.textContent = `${draft.mode === "reply" ? "Reply" : "Comment"} · ${formatRevision(draft.context)}`;
+      const meta = document.createElement("small");
+      meta.textContent = draft.pendingIntent ? "Send can be retried with its saved operation ID" : "Draft is held in this page";
+      button.append(label, meta);
+      button.setAttribute("aria-current", draft.id === state.activeDraftId ? "true" : "false");
+      button.addEventListener("click", () => {
+        state.activeDraftId = draft.id;
+        renderDraft();
+        draftBody.focus();
+      });
+      draftList.append(button);
+    }
+  }
+
+  function renderDraft() {
+    const draft = state.drafts.find(item => item.id === state.activeDraftId);
+    draftSection.hidden = !draft;
+    if (!draft) return;
+    draftBody.value = draft.body;
+    draftOrigin.textContent = `${draft.mode === "reply" ? `Reply to ${draft.threadId.slice(0, 12)}` : threadLabel({context:{anchor:draft.anchor}})} · ${formatRevision(draft.context)} · as ${draft.author.author_name || "Anonymous"} (${draft.author.author_kind || "unknown"})`;
+    sendButton.disabled = draft.inFlight;
+    sendButton.textContent = draft.pendingIntent ? "Retry saved send" : "Send";
+    retryStatus.textContent = draft.pendingIntent && draft.body !== draft.pendingIntent.body
+      ? "The saved send may have reached the service. Retry it first; the newer edit will remain afterward."
+      : draft.pendingIntent ? (draft.notice || "The saved send is retained with the same operation ID.") : draft.notice;
+  }
+
+  draftBody.addEventListener("input", () => {
+    const draft = state.drafts.find(item => item.id === state.activeDraftId);
+    if (!draft) return;
+    draft.body = draftBody.value;
+    draft.notice = "";
+    renderDrafts();
+    if (draft.pendingIntent && draft.body !== draft.pendingIntent.body) {
+      retryStatus.textContent = "The edited text is still in this draft. Retry the saved send first; the edit will remain afterward.";
+    }
+  });
+
+  document.getElementById("revision-comment").addEventListener("click", () => startDraft({type: "revision_only"}));
+  document.getElementById("close-draft").addEventListener("click", () => {
+    state.activeDraftId = "";
+    renderDraft();
+    renderDrafts();
+    document.getElementById("revision-comment").focus();
+  });
+  document.getElementById("reply-thread").addEventListener("click", () => {
+    if (state.selectedThread) startDraft({type: "revision_only"}, "reply", state.selectedThread);
+  });
+
+  function normalizeChildAnchor(candidate) {
+    if (!candidate || typeof candidate !== "object") return null;
+    const origin = {artifact_id: state.context.artifactId, revision_id: state.context.revisionId, source_sha256: state.context.sourceSha256};
+    if ((state.context.format === "text/html" || state.context.format === "application/zip") && candidate.type === "live_hint" && candidate.live_hint && typeof candidate.live_hint.quote === "string") {
+      const live = candidate.live_hint;
+      const quote = live.quote;
+      const path = typeof live.path === "string" ? live.path.slice(0, 256) : "";
+      if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) return null;
+      return {type: "live_hint", live_hint: {quote, ...(path ? {path} : {})}};
+    }
+    if (state.context.format === "text/markdown" && candidate.type === "markdown_source" && candidate.markdown_source) {
+      const selection = candidate.markdown_source;
+      if (selection.version !== "markdown-source-v1" || !Number.isSafeInteger(selection.start_byte) || !Number.isSafeInteger(selection.end_byte) ||
+          selection.start_byte < 0 || selection.end_byte <= selection.start_byte || typeof selection.quote !== "string" ||
+          new TextEncoder().encode(selection.quote).length > 1500) return null;
+      return {type: "markdown_source", markdown_source: {...selection, origin}};
+    }
+    if (state.context.format === "text/markdown" && candidate.type === "markdown_rendered" && candidate.markdown_rendered) {
+      const selection = candidate.markdown_rendered;
+      if (selection.version !== "markdown-rendered-v1" || !Number.isSafeInteger(selection.block) || !Number.isSafeInteger(selection.start_utf16) ||
+          !Number.isSafeInteger(selection.end_utf16) || selection.block < 1 || selection.start_utf16 < 0 || selection.end_utf16 <= selection.start_utf16 ||
+          typeof selection.quote !== "string" || new TextEncoder().encode(selection.quote).length > 1500) return null;
+      return {type: "markdown_rendered", markdown_rendered: {...selection, origin}};
+    }
+    return null;
+  }
+
+  function showSuggestion(anchor, label, details = "") {
+    const capturedContext = {...state.context};
+    state.pendingAnchor = {anchor, context: capturedContext};
+    suggestionLabel.textContent = label;
+    suggestionQuote.textContent = anchor.type === "live_hint" ? anchor.live_hint.quote :
+      anchor.markdown_source ? anchor.markdown_source.quote : anchor.markdown_rendered ? anchor.markdown_rendered.quote :
+      anchor.stored_projection ? anchor.stored_projection.quote : "";
+    suggestionDetails.textContent = `${details} Selected context: ${formatRevision(capturedContext)}.`;
+    suggestion.hidden = false;
+  }
+
+  confirmSelection.addEventListener("click", () => {
+    if (!state.pendingAnchor) return;
+    const pending = state.pendingAnchor;
+    state.pendingAnchor = null;
+    suggestion.hidden = true;
+    startDraft(pending.anchor, "create", null, pending.context);
+  });
+  document.getElementById("dismiss-selection").addEventListener("click", () => {
+    state.pendingAnchor = null;
+    suggestion.hidden = true;
+  });
+
+  function messageAnchor(anchor) {
+    if (anchor && anchor.type === "markdown_source" && anchor.markdown_source) {
+      return normalizeChildAnchor({type: "markdown_source", markdown_source: anchor.markdown_source});
+    }
+    if (anchor && anchor.type === "markdown_rendered" && anchor.markdown_rendered) {
+      return normalizeChildAnchor({type: "markdown_rendered", markdown_rendered: anchor.markdown_rendered});
+    }
+    if (anchor && anchor.type === "live_hint") return normalizeChildAnchor(anchor);
+    return null;
+  }
+
+  let lastMessageAt = 0;
+  window.addEventListener("message", event => {
+    if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
+    const now = Date.now();
+    if (now - lastMessageAt < 80) return;
+    lastMessageAt = now;
+    if (event.data.type === "aidrop-review-selection") {
+      const anchor = messageAnchor(event.data.anchor);
+      if (!anchor) return;
+      const label = anchor.type === "live_hint" ? "Unverified live selection (hint only)" :
+        anchor.type === "markdown_source" ? "Original Markdown source (server checks exact bytes)" :
+        "Rendered Markdown selection (server checks the mapping)";
+      showSuggestion(anchor, label, "This is a pending suggestion. The shell's selected revision remains authoritative.");
+      return;
+    }
+    if (event.data.type === "aidrop-review-navigation" && typeof event.data.href === "string" && event.data.href.length <= 2048) {
+      let destination;
+      try { destination = new URL(event.data.href, location.href); } catch (_) { return; }
+      if (destination.origin !== location.origin || !/^\/p\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(destination.pathname)) return;
+      state.pendingNavigation = destination.pathname;
+      navigationLabel.textContent = `${destination.pathname} was suggested by the preview. Open it from this trusted shell to change the displayed artifact.`;
+      navigationSuggestion.hidden = false;
+    }
+  });
+
+  async function fetchContext(pathname) {
+    const response = await fetch(pathname, {credentials: "omit", cache: "no-store", redirect: "error"});
+    if (!response.ok) throw new Error(`The linked artifact returned ${response.status}.`);
+    const html = await response.text();
+    const documentValue = new DOMParser().parseFromString(html, "text/html");
+    const element = documentValue.getElementById("review-shell");
+    if (!element) throw new Error("This link does not open a supported artifact preview.");
+    const next = readContext(element);
+    if (!next.project || !next.artifact || !next.artifactId || !next.revisionId || !next.contentURL || !next.revisionURL) {
+      throw new Error("The linked preview did not provide a complete pinned revision.");
+    }
+    return next;
+  }
+
+  async function navigateToSuggestion(push) {
+    const pathname = state.pendingNavigation;
+    if (!pathname) return;
+    document.getElementById("open-linked-artifact").disabled = true;
+    try {
+      const next = await fetchContext(pathname);
+      if (push) history.pushState({reviewShell: true}, "", pathname);
+      applyContext(next);
+      state.pendingNavigation = "";
+      navigationSuggestion.hidden = true;
+      setStatus(`Showing ${formatRevision(state.context)}. Existing drafts retain their original revision.`);
+      refreshFeedback();
+    } catch (error) {
+      setStatus(error.message);
+    } finally {
+      document.getElementById("open-linked-artifact").disabled = false;
+    }
+  }
+
+  function applyContext(next) {
+    state.context = next;
+    state.projectionGeneration += 1;
+    shell.dataset.project = next.project;
+    shell.dataset.artifact = next.artifact;
+    shell.dataset.artifactId = next.artifactId;
+    shell.dataset.revisionId = next.revisionId;
+    shell.dataset.sourceSha256 = next.sourceSha256;
+    shell.dataset.format = next.format;
+    shell.dataset.contentUrl = next.contentURL;
+    shell.dataset.revisionUrl = next.revisionURL;
+    frame.title = `${next.artifact} published content`;
+    frame.src = next.contentURL;
+    document.title = `${next.artifact} · ${next.project} · AI Drop`;
+    const projectLink = document.getElementById("project-link");
+    if (projectLink) {
+      projectLink.href = `/p/${encodeURIComponent(next.project)}/`;
+      projectLink.textContent = next.project;
+    }
+    const currentLabel = document.querySelector('.breadcrumbs [aria-current="page"]');
+    if (currentLabel) currentLabel.textContent = next.artifact;
+    const revisionLink = document.getElementById("revision-link");
+    if (revisionLink) revisionLink.href = next.revisionURL;
+    if (sourceDetails) {
+      sourceDetails.hidden = next.format === "text/markdown";
+      state.projection = null;
+      state.projectionFilesLoaded = false;
+      state.projectionAfter = null;
+      sourceFile.replaceChildren();
+      projectionText.replaceChildren();
+      projectionMeta.textContent = "";
+    }
+    state.selectedThread = null;
+    state.feedbackGeneration += 1;
+    threadDetail.hidden = true;
+    if (sourceDetails && !panel.hidden && next.format !== "text/markdown") loadProjectionFiles();
+  }
+
+  document.getElementById("open-linked-artifact").addEventListener("click", () => navigateToSuggestion(true));
+  document.getElementById("dismiss-navigation").addEventListener("click", () => {
+    state.pendingNavigation = "";
+    navigationSuggestion.hidden = true;
+  });
+  window.addEventListener("popstate", async () => {
+    const path = location.pathname;
+    if (!/^\/p\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(path)) return;
+    state.pendingNavigation = path;
+    await navigateToSuggestion(false);
+  });
+
+  async function loadProjectionFiles() {
+    if (!sourceDetails || state.projectionFilesLoaded) return;
+    state.projectionFilesLoaded = true;
+    const selected = {...state.context};
+    const generation = ++state.projectionGeneration;
+    const base = selected.revisionURL.replace(/\/preview\/$/, "");
+    const after = state.projectionAfter;
+    if (!after) sourceFile.replaceChildren();
+    try {
+      const url = new URL(`${base}/review/stored-projection-v1`, location.origin);
+      if (after) url.searchParams.set("after", after);
+      const page = await readJSON(url.pathname + url.search);
+      if (generation !== state.projectionGeneration || !sameRevision(selected, state.context)) return;
+      for (const file of page.files || []) {
+        const option = document.createElement("option");
+        option.value = file.file_path;
+        option.textContent = `${file.file_path || "Standalone HTML"} · ${file.size} bytes`;
+        sourceFile.append(option);
+      }
+      state.projectionAfter = page.after || null;
+      document.getElementById("load-more-files").hidden = !state.projectionAfter;
+      if (!sourceFile.options.length) {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = "No supported HTML source files";
+        sourceFile.append(option);
+      }
+      if ((page.files || []).length) await loadProjection();
+      else projectionMeta.textContent = "A stored text projection is unavailable. Use a confirmed live hint or revision comment.";
+    } catch (error) {
+      if (generation !== state.projectionGeneration || !sameRevision(selected, state.context)) return;
+      state.projectionFilesLoaded = false;
+      projectionMeta.textContent = `Stored text is unavailable: ${error.message}. Use a confirmed live hint or revision comment.`;
+    }
+  }
+
+  async function loadProjection() {
+    if (!sourceDetails || !sourceFile.options.length) return;
+    const selected = {...state.context};
+    const filePath = sourceFile.value;
+    const generation = ++state.projectionGeneration;
+    projectionText.replaceChildren();
+    projectionMeta.textContent = "Loading bounded stored text…";
+    const base = state.context.revisionURL.replace(/\/preview\/$/, "");
+    const url = new URL(`${base}/review/stored-projection-v1`, location.origin);
+    url.searchParams.set("file_path", filePath);
+    try {
+      const projection = await readJSON(url.pathname + url.search);
+      if (generation !== state.projectionGeneration || !sameRevision(selected, state.context) || sourceFile.value !== filePath) return;
+      state.projection = projection;
+      projection.blocks.forEach(block => {
+        const paragraph = document.createElement("p");
+        paragraph.dataset.start = String(block.start);
+        paragraph.dataset.end = String(block.end);
+        paragraph.textContent = block.text;
+        projectionText.append(paragraph);
+      });
+      projectionMeta.textContent = `Stored file: ${projection.file_path || "standalone HTML"} · ${formatRevision(selected)} · SHA-256 ${projection.file_sha256} · ${projection.mapping_version} · ${projection.units} · server validates on send.`;
+      if (!projection.blocks.length) projectionMeta.textContent += " No supported prose was found; use a live hint or revision comment.";
+    } catch (error) {
+      if (generation !== state.projectionGeneration || !sameRevision(selected, state.context) || sourceFile.value !== filePath) return;
+      state.projection = null;
+      projectionMeta.textContent = `Stored text is unavailable: ${error.message}. Use a confirmed live hint or revision comment.`;
+    }
+  }
+
+  if (sourceDetails) {
+    sourceDetails.addEventListener("toggle", () => { if (sourceDetails.open) loadProjectionFiles(); });
+    document.getElementById("load-source").addEventListener("click", loadProjection);
+    sourceFile.addEventListener("change", loadProjection);
+    document.getElementById("load-more-files").addEventListener("click", () => loadProjectionFilesPage());
+    projectionText.addEventListener("mouseup", captureProjectionSelection);
+    projectionText.addEventListener("keyup", captureProjectionSelection);
+  }
+
+  async function loadProjectionFilesPage() {
+    if (!sourceDetails || !state.projectionAfter) return;
+    state.projectionFilesLoaded = false;
+    await loadProjectionFiles();
+  }
+
+  function rangeOffset(root, container, offset) {
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    range.setEnd(container, offset);
+    return range.toString().length;
+  }
+
+  function captureProjectionSelection() {
+    if (!state.projection) return;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount !== 1) return;
+    const range = selection.getRangeAt(0);
+    const blockElement = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
+    const block = blockElement && blockElement.closest("p[data-start]");
+    const endElement = range.endContainer.nodeType === Node.ELEMENT_NODE ? range.endContainer : range.endContainer.parentElement;
+    const endBlock = endElement && endElement.closest("p[data-start]");
+    if (!block || !projectionText.contains(range.endContainer) || endBlock !== block) {
+      projectionMeta.textContent = "This selection spans unsupported stored-text blocks. Select within one paragraph, choose another file, or use a confirmed live hint or revision comment.";
+      return;
+    }
+    const quote = selection.toString();
+    if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) {
+      projectionMeta.textContent = "This selection is empty or longer than the supported limit. Choose a smaller selection or use a confirmed live hint or revision comment.";
+      return;
+    }
+    const start = Number(block.dataset.start) + rangeOffset(block, range.startContainer, range.startOffset);
+    const end = Number(block.dataset.start) + rangeOffset(block, range.endContainer, range.endOffset);
+    if (start >= end) return;
+    const file = state.projection;
+    const anchor = {type: "stored_projection", stored_projection: {
+      file_path: file.file_path, file_sha256: file.file_sha256, mapping_version: file.mapping_version,
+      units: file.units, start, end, quote,
+    }};
+    showSuggestion(anchor, "Trusted stored text selection", `Stored source: ${file.file_path || "standalone HTML"} · SHA-256 ${file.file_sha256}. This does not identify the active live page.`);
+  }
+
+  async function sendActiveDraft() {
+    const draft = state.drafts.find(item => item.id === state.activeDraftId);
+    if (!draft || draft.inFlight) return;
+    if (!draft.pendingIntent) {
+      if (!draft.body.trim()) {
+        retryStatus.textContent = "Write a comment before sending.";
+        draftBody.focus();
+        return;
+      }
+      draft.pendingIntent = {
+        operationId: draft.operationId,
+        body: draft.body,
+        author: {...draft.author},
+        anchor: structuredClone(draft.anchor),
+        context: {...draft.context},
+        mode: draft.mode,
+        threadId: draft.threadId,
+      };
+    }
+    const intent = structuredClone(draft.pendingIntent);
+    const payload = {
+      artifact_id: intent.context.artifactId,
+      revision_id: intent.context.revisionId,
+      operation_id: intent.operationId,
+      author_id: intent.author.author_id,
+      author_name: intent.author.author_name,
+      author_kind: intent.author.author_kind,
+      body: intent.body,
+    };
+    let path = `${apiBase(intent.context)}/feedback`;
+    if (intent.mode === "reply") path = `${apiBase(intent.context)}/threads/${encodeURIComponent(intent.threadId)}/comments`;
+    if (intent.mode === "create") payload.anchor = intent.anchor;
+    draft.inFlight = true;
+    renderDraft();
+    retryStatus.textContent = "Sending…";
+    try {
+      await readJSON(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+      draft.inFlight = false;
+      draft.pendingIntent = null;
+      if (draft.body === intent.body) {
+        state.drafts = state.drafts.filter(item => item.id !== draft.id);
+        state.activeDraftId = "";
+        retryStatus.textContent = "Comment sent.";
+      } else {
+        draft.operationId = operationId();
+        draft.notice = "The sent text was saved. Newer edits remain as a separate draft.";
+      }
+      renderDrafts();
+      renderDraft();
+      refreshFeedback();
+    } catch (error) {
+      draft.inFlight = false;
+      if (error instanceof TypeError || error.code === "feedback_outcome_uncertain" || error.code === "feedback_timeout" || error.code === "network_error") {
+        draft.pendingIntent = intent;
+        draft.notice = "The result is uncertain. Retry the saved request with the same operation ID.";
+      } else {
+        draft.pendingIntent = null;
+        if (error.code === "idempotency_conflict") draft.operationId = operationId();
+        draft.notice = `Comment was not sent: ${error.message}`;
+      }
+      renderDrafts();
+      renderDraft();
+    }
+  }
+
+  sendButton.addEventListener("click", sendActiveDraft);
+
+  function refreshContextHint() {
+    const revision = document.getElementById("revision-summary");
+    if (revision) revision.textContent = `Comments and drafts stay on ${formatRevision(state.context)}.`;
+  }
+
+  refreshContextHint();
+})();

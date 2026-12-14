@@ -403,7 +403,8 @@ func TestCrossInterfaceReleaseWorkflowAcrossFormats(t *testing.T) {
 	if markdownUpdated.PublicURL != markdownCreated.PublicURL || !markdownUpdated.CreatedAt.Equal(markdownCreated.CreatedAt) {
 		t.Errorf("Markdown update changed stable identity: before=%+v after=%+v", markdownCreated, markdownUpdated)
 	}
-	if viewed := performRequest(handler, http.MethodGet, markdownUpdated.PublicURL, "", "", nil); viewed.Code != http.StatusOK || !strings.Contains(viewed.Body.String(), "Release notes v2") {
+	viewed := performRequest(handler, http.MethodGet, markdownUpdated.PublicURL, "", "", nil)
+	if viewed.Code != http.StatusOK || !strings.Contains(viewed.Body.String(), "Release notes v2") {
 		t.Errorf("updated Markdown view status=%d body=%q", viewed.Code, viewed.Body.String())
 	}
 	if source := performRequest(handler, http.MethodGet, markdownPath+"/source", token, "", nil); source.Code != http.StatusOK || !bytes.Equal(source.Body.Bytes(), markdownV2) {

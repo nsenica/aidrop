@@ -91,6 +91,33 @@ func (r *Repository) GetRevisionPublicRoot(project, artifact, revisionID string)
 	return *record.revision, body, nil
 }
 
+// GetLatestRevisionPublicRoot returns the exact immutable revision selected by
+// one committed head read together with its public root bytes.
+func (r *Repository) GetLatestRevisionPublicRoot(project, artifact string) (Revision, []byte, error) {
+	if r.volume == nil {
+		metadata, body, err := r.GetPublicRoot(project, artifact)
+		return Revision{Metadata: metadata}, body, err
+	}
+	if err := validateRevisionSlugs(project, artifact); err != nil {
+		return Revision{}, nil, err
+	}
+	unlock := r.lockArtifact(project, artifact, false)
+	defer unlock()
+	head, err := r.readRevisionHead(project, artifact)
+	if err != nil {
+		return Revision{}, nil, err
+	}
+	record, err := r.readRevisionRecord(project, artifact, head.Latest)
+	if err != nil {
+		return Revision{}, nil, err
+	}
+	body, err := r.readPublicRootLocked(project, artifact, record)
+	if err != nil {
+		return Revision{}, nil, err
+	}
+	return *record.revision, body, nil
+}
+
 // GetRevisionSiteFile returns an extracted file from one committed ZIP revision.
 func (r *Repository) GetRevisionSiteFile(project, artifact, revisionID, sitePath string) ([]byte, error) {
 	_, contents, err := r.ReadRevisionSiteFile(project, artifact, revisionID, sitePath)

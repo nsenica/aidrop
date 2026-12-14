@@ -10,10 +10,14 @@ const fixture = require('../internal/mdview/testdata/coordinates.json');
 const bytes = Buffer.from(fixture.source);
 const bomSource = '\uFEFFfirst\rsecond';
 const revision = { artifact_id: 'fixture-artifact', revision_id: 'fixture-r1' };
-const publicPath = '/p/markdown-proof/coordinates/';
 const adapterPath = '/__markdown-proof__/selection.mjs';
 let scratch;
 let manifest;
+let markdownChildPath;
+
+function markdownPath(slug, identity) {
+  return `/_aidrop/revisions/markdown-proof/${slug}/${identity.revision_id}/content/`;
+}
 
 function validate(candidate = {}) {
   const output = execFileSync(path.join(scratch, 'markdown-proof'), {
@@ -43,7 +47,7 @@ async function bindProof(page, projection) {
 }
 
 async function openProof(page, setup) {
-  await page.goto(publicPath);
+  await page.goto(markdownChildPath);
   const prose = page.getByRole('article', { name: 'Rendered Markdown' });
   await expect(prose.locator('.mermaid-diagram svg')).toBeVisible({ timeout: 30_000 });
   await expect(prose.locator('.plantuml-diagram img')).toBeVisible({ timeout: 30_000 });
@@ -75,21 +79,36 @@ async function publishFixture(slug, bytes) {
   const response = await fetch(artifact, {
     method: 'POST', headers: { authorization, 'content-type': 'text/markdown; charset=utf-8' }, body: bytes,
   });
+  const responseText = await response.text();
+  let identity;
+  if (response.status === 201) identity = JSON.parse(responseText);
   // Playwright can restart the worker against the same isolated service.
   // A preexisting upload is reusable only if its source is still identical.
-  expect([201, 409], await response.text()).toContain(response.status);
+  expect([201, 409], responseText).toContain(response.status);
   const source = await fetch(`${artifact}/source`, { headers: { authorization } });
   expect(source.status).toBe(200);
   expect(Buffer.from(await source.arrayBuffer())).toEqual(bytes);
+  if (!identity) {
+    const shell = await fetch(`${baseURL}/p/markdown-proof/${slug}/`);
+    expect(shell.status).toBe(200);
+    identity = {
+      artifact_id: shell.headers.get('x-ai-drop-artifact-id'),
+      revision_id: shell.headers.get('x-ai-drop-revision-id'),
+    };
+  }
+  return identity;
 }
 
 test.beforeAll(async () => {
   expect(createHash('sha256').update(bytes).digest('hex')).toBe(fixture.source_sha256);
-  scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'aidrop-markdown-proof-'));
+  const runtimeRoot = process.env.AIDROP_TEST_RUNTIME_DIR || os.tmpdir();
+  fs.mkdirSync(runtimeRoot, { recursive: true });
+  scratch = fs.mkdtempSync(path.join(runtimeRoot, 'aidrop-markdown-proof-'));
   execFileSync('go', ['build', '-o', path.join(scratch, 'markdown-proof'), './browser-tests/markdown-proof'], { cwd: repo });
   manifest = validate();
   expect(manifest.origin).toEqual({ ...revision, source_sha256: fixture.source_sha256 });
-  await publishFixture('coordinates', bytes);
+  const identity = await publishFixture('coordinates', bytes);
+  markdownChildPath = markdownPath('coordinates', identity);
 });
 
 test.afterAll(() => {
@@ -231,9 +250,9 @@ test('source pane keyboard selection and copy lead to exact original-byte valida
 
 test('source pane preserves a leading BOM and recovers a lone CR', async ({ page, context }) => {
   const input = { source: bomSource, revision: { ...revision, artifact_id: 'fixture-bom' } };
-  await publishFixture('bom', Buffer.from(bomSource));
+  const identity = await publishFixture('bom', Buffer.from(bomSource));
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  await page.goto('/p/markdown-proof/bom/');
+  await page.goto(markdownPath('bom', identity));
   await bindProof(page, validate(input));
   await page.evaluate(() => window.markdownProof.openSource());
   const textarea = page.getByRole('textbox', { name: 'Original Markdown source' });
@@ -276,8 +295,8 @@ test('tab-separated diagram metadata preserves neighboring Mermaid fence hints',
   ];
   const source = fences.join('\n');
   const input = { source, revision: { ...revision, artifact_id: 'fixture-mixed-mermaid' } };
-  await publishFixture('mixed-mermaid', Buffer.from(source));
-  await page.goto('/p/markdown-proof/mixed-mermaid/');
+  const identity = await publishFixture('mixed-mermaid', Buffer.from(source));
+  await page.goto(markdownPath('mixed-mermaid', identity));
   const diagrams = page.locator('.prose .mermaid-diagram');
   await expect(diagrams.locator('svg')).toHaveCount(fences.length, { timeout: 30_000 });
   await bindProof(page, validate(input));

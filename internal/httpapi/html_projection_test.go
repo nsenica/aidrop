@@ -100,7 +100,7 @@ func TestHTMLProjectionAgainstLiveZIPRevisions(t *testing.T) {
 	}
 	preview, headers := htmlTestHTTP(t, server, http.MethodGet, prefix+"/content/"+entry, nil, http.StatusOK)
 	if !bytes.Contains(preview, []byte(csp)) || headers.Get("Content-Security-Policy") !=
-		"sandbox allow-scripts allow-top-navigation-by-user-activation; base-uri 'none'" ||
+		"sandbox allow-scripts; base-uri 'none'" || !bytes.Contains(preview, []byte(`data-aidrop-review-bridge`)) ||
 		headers.Get("X-AI-Drop-Revision-ID") != first.RevisionID {
 		t.Fatalf("preview policy or revision changed: %s %v", preview, headers)
 	}

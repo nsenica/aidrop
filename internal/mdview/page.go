@@ -3,6 +3,7 @@ package mdview
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"html/template"
 
 	"github.com/yuin/goldmark"
@@ -10,12 +11,13 @@ import (
 )
 
 type pageData struct {
-	Project      string
-	Artifact     string
-	RenderedHTML template.HTML
-	SourceBase64 string
-	HasMermaid   bool
-	HasPlantUML  bool
+	Project            string
+	Artifact           string
+	RenderedHTML       template.HTML
+	SourceBase64       string
+	CoordinateManifest template.JS
+	HasMermaid         bool
+	HasPlantUML        bool
 }
 
 var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype html>
@@ -116,6 +118,10 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
         <p>Published in <a href="/p/{{.Project}}/">{{.Project}}</a></p>
       </header>
       <article class="prose" aria-label="Rendered Markdown">{{.RenderedHTML}}</article>
+      {{if .CoordinateManifest}}
+      <p id="markdown-selection-status" role="status" aria-live="polite" hidden></p>
+      <button id="markdown-open-source-selection" type="button" hidden>Open original source</button>
+      {{end}}
       <details class="source-panel">
         <summary>View original Markdown source</summary>
         <div class="source-toolbar"><span>The exact uploaded source</span><button id="copy-source" type="button">Copy source</button></div>
@@ -362,6 +368,73 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
     })();
   </script>
   {{end}}
+  {{if .CoordinateManifest}}
+  <script type="application/json" id="markdown-coordinate-manifest">{{.CoordinateManifest}}</script>
+  <script type="module">
+    import {bindMarkdownSelections} from "/assets/markdown-selection.mjs";
+    (() => {
+      const manifest = JSON.parse(document.getElementById("markdown-coordinate-manifest").textContent);
+      const sourceData = document.getElementById("markdown-source-data").value;
+      const sourceBytes = Uint8Array.from(atob(sourceData), character => character.charCodeAt(0));
+      const adapter = bindMarkdownSelections(document.querySelector(".prose"), document.getElementById("markdown-source"), sourceBytes, manifest);
+      const status = document.getElementById("markdown-selection-status");
+      const openSource = document.getElementById("markdown-open-source-selection");
+      let pendingSourceRange;
+      const send = anchor => {
+        if (window.parent !== window) window.parent.postMessage({type:"aidrop-review-selection", anchor}, "*");
+      };
+      const showFallback = result => {
+        if (!result.reason || result.reason === "empty_selection") return;
+        pendingSourceRange = result.source_range;
+        status.textContent = result.next === "source_pane"
+          ? "Rendered selection unavailable (" + result.reason + "). Open the original source or comment on this revision."
+          : "Source selection unavailable (" + result.reason + "). Comment on this revision.";
+        status.hidden = false;
+        openSource.hidden = result.next !== "source_pane";
+      };
+      document.addEventListener("selectionchange", () => {
+        const selection = window.getSelection();
+        if (!selection || selection.rangeCount !== 1) return;
+        const result = adapter.captureRendered(selection.getRangeAt(0));
+        if (result.selection) {
+          status.hidden = true;
+          openSource.hidden = true;
+          send({type:"markdown_rendered", markdown_rendered:result.selection});
+        } else {
+          showFallback(result);
+        }
+      });
+      const source = document.getElementById("markdown-source");
+      source.addEventListener("select", () => {
+        const result = adapter.captureSource();
+        if (result.selection) {
+          status.hidden = true;
+          openSource.hidden = true;
+          send({type:"markdown_source", markdown_source:result.selection});
+        } else {
+          showFallback(result);
+        }
+      });
+      openSource.addEventListener("click", () => {
+        adapter.openSource(pendingSourceRange);
+        status.hidden = true;
+        openSource.hidden = true;
+      });
+      document.addEventListener("click", event => {
+        if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
+        if (!link || link.hasAttribute("download") || (link.target && link.target.toLowerCase() !== "_self")) return;
+        try {
+          const current = new URL(document.location.href);
+          const destination = new URL(link.href, current);
+          if (destination.origin !== current.origin || !destination.pathname.startsWith("/p/")) return;
+          event.preventDefault();
+          if (window.parent !== window) window.parent.postMessage({type:"aidrop-review-navigation", href:destination.href}, "*");
+        } catch (_) {}
+      });
+    })();
+  </script>
+  {{end}}
 </body>
 </html>
 `))
@@ -370,6 +443,24 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
 // renderer omits raw HTML and potentially dangerous link destinations by default.
 // The only trusted HTML passed to the template is output from that renderer.
 func RenderPage(project, artifact string, source []byte) ([]byte, bool, error) {
+	return renderPage(project, artifact, source, "")
+}
+
+// RenderReviewPage adds the versioned coordinate manifest used by the shared
+// review shell. The manifest contains only service-generated text and ranges.
+func RenderReviewPage(project, artifact string, source []byte, revision RevisionRef) ([]byte, bool, error) {
+	projection, err := BuildProjection(revision, source)
+	if err != nil {
+		return nil, false, err
+	}
+	manifest, err := json.Marshal(projection.Manifest())
+	if err != nil {
+		return nil, false, err
+	}
+	return renderPage(project, artifact, source, template.JS(manifest))
+}
+
+func renderPage(project, artifact string, source []byte, coordinateManifest template.JS) ([]byte, bool, error) {
 	var rendered bytes.Buffer
 	if err := markdown().Convert(source, &rendered); err != nil {
 		return nil, false, err
@@ -377,12 +468,13 @@ func RenderPage(project, artifact string, source []byte) ([]byte, bool, error) {
 	hasMermaid := bytes.Contains(rendered.Bytes(), []byte(`<code class="language-mermaid">`))
 	hasPlantUML := bytes.Contains(rendered.Bytes(), []byte(`<code class="language-plantuml">`)) || bytes.Contains(rendered.Bytes(), []byte(`<code class="language-puml">`))
 	data := pageData{
-		Project:      project,
-		Artifact:     artifact,
-		RenderedHTML: template.HTML(rendered.String()),
-		SourceBase64: base64.StdEncoding.EncodeToString(source),
-		HasMermaid:   hasMermaid,
-		HasPlantUML:  hasPlantUML,
+		Project:            project,
+		Artifact:           artifact,
+		RenderedHTML:       template.HTML(rendered.String()),
+		SourceBase64:       base64.StdEncoding.EncodeToString(source),
+		CoordinateManifest: coordinateManifest,
+		HasMermaid:         hasMermaid,
+		HasPlantUML:        hasPlantUML,
 	}
 	var page bytes.Buffer
 	if err := pageTemplate.Execute(&page, data); err != nil {

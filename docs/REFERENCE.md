@@ -104,14 +104,15 @@ For `result.url === "/p/demo/homepage/"`, this produces
 ## Public revisions and update checks
 
 `/p/{project}/{artifact}/` remains the latest preview. An HTML or ZIP viewer
-opened at that URL selects one revision for its iframe. Publishing again does
-not switch the open viewer. Use **Link to this revision** in the HTML or ZIP
-viewer, or construct the preview URL from the publication's `revision_id`.
+opened at that URL selects one retained revision for its preview frame.
+Markdown, HTML and ZIP revisions use the shared review shell when retained
+revision metadata is available. Publishing again does not switch an open
+shell. Use **This revision** in the shell, or construct a revision-qualified
+URL from the publication's `revision_id`.
 Unqualified direct file and embedded URLs remain latest aliases for existing
 clients. The embedded alias accepts standalone HTML at its root and ZIP at
 its root or an extracted path. It returns `404 route not found` for Markdown
-or a subpath of standalone HTML. A clicked cross-artifact `/p/` link leaves
-the current viewer and opens the destination's latest preview.
+or a subpath of standalone HTML.
 
 All retained revisions are public without accounts until explicit artifact
 or project deletion. Publishing new content leaves the existing history
@@ -125,11 +126,66 @@ For the following public GET and HEAD routes, let `R` be
 
 | Route | Result |
 | --- | --- |
-| `R/preview/` | Revision viewer for HTML/ZIP or the rendered Markdown page |
+| `R/preview/` | Shared revision review shell for retained HTML, ZIP and Markdown |
 | `R/source` | Exact upload as a sandboxed attachment, including the original ZIP archive |
 | `R/files/{path}` | Exact extracted ZIP file with the same MIME and sandbox-or-download policy as management file reads |
-| `R/content/` and `R/content/{path}` | HTML/ZIP preview document and ZIP assets. A path ending in `/` selects that directory's `index.html` |
-| `R/review/stored-projection-v1` | Reserved revision-bound review representation. Returns `501 review_unavailable` pending the review shell’s integration with the internal adapter. [Stored HTML projection contract](HTML_PROJECTION.md) |
+| `R/content/` and `R/content/{path}` | Pinned HTML/ZIP document and ZIP assets, or the rendered Markdown child page. A path ending in `/` selects that directory's `index.html` |
+| `R/review/stored-projection-v1` | Revision-bound HTML file listing, or inert plain-text projection for an explicitly selected `file_path`. A listing can continue with `after`. [Stored HTML projection contract](HTML_PROJECTION.md) |
+
+The stored projection route returns `200` for supported files, `404` when a
+selected retained file is unavailable, `422` outside the bounded HTML subset,
+and `503` when source work is busy or retained bytes are unavailable. Markdown
+does not use this route. Responses identify the selected revision and never
+fall through to latest content.
+
+### Shared review shell and comments
+
+For retained revisions, the shell owns the artifact and revision context,
+comment panel, participant profile, drafts, and retries. The shell's published
+content stays in an opaque `sandbox allow-scripts` frame. It has no management
+bearer token, moderation, or deletion control. Public feedback reads and
+explicit web writes use the existing revision-bound feedback routes.
+
+Selecting content does not create a draft or send a request. A child selection
+or link is only an untrusted suggestion shown in the trusted shell. The
+reviewer confirms a selection to start a draft and presses **Send** to submit.
+HTML/ZIP live selections are labelled unverified hints; they do not prove which
+page or frame was displayed. Cross-artifact `/p/` links can be opened from the
+shell only after confirmation and resolve to the destination's latest
+supported preview. Supported relative links inside a ZIP remain pinned to its
+selected revision. Browser-enforced root, external, base-URL, or unsupported
+navigation behavior can leave the revision or remain unavailable.
+
+The shell can also list retained HTML files and display the selected file's
+service-generated stored text. Its UI shows that file path, digest, mapping
+version, coordinate units, and pinned revision separately from the live page.
+For a stored-source draft, the server validates coordinates against the exact
+retained source on send.
+The projection contains text nodes only; it is not a reconstruction of page
+markup, CSS, scripts, runtime changes, or the active page. Unsupported or
+ambiguous selections can use another supported stored file or a revision-only
+comment.
+
+The local participant name, kind, and grouping ID are claims, not verified
+identity. The shell remembers this profile in local storage when available and
+falls back to memory when storage is disabled. Draft attribution, revision,
+anchor, body, and operation ID are captured for an explicit draft and retained
+through panel collapse and supported linked-artifact navigation. Drafts are
+held in the current page only: reloading or closing the top-level page loses
+them. Navigating the embedded document can reset its native form state.
+
+The declared stored-text support is the bounded subset in
+[`HTML_PROJECTION.md`](HTML_PROJECTION.md). The browser tests exercise the Go
+service in Chromium, including narrow viewport and keyboard panel behavior;
+they do not constitute a dedicated screen-reader assessment. Firefox and
+WebKit are unavailable in the qualification environment. Root-relative or
+absolute ZIP URLs, `<base>`-dependent standalone HTML, SPA behavior,
+subframes, shadow DOM, unsupported encodings, and other untested browsers do
+not have a claim of pinned navigation or live selection support. The Markdown
+selection validators are documented in
+[`MARKDOWN_COORDINATES.md`](MARKDOWN_COORDINATES.md); unsupported rendered
+ranges show a reason and offer the original source pane, with a revision
+comment available in the shell.
 
 Unknown revisions, files and transformation versions return 404. Supported
 relative ZIP URLs, including nested links, module imports and assets, resolve
@@ -253,6 +309,9 @@ Markdown preview. The source disclosure and authenticated source endpoint
 continue to preserve the exact uploaded Markdown bytes. The bundled MIT
 license and package version are recorded under
 [`internal/mdview/assets/plantuml`](../internal/mdview/assets/plantuml/).
+The public renderer response does not set `X-Frame-Options`, allowing this
+isolated renderer to load inside the opaque Markdown preview. Its restrictive
+Content Security Policy still denies network connections and remote includes.
 
 Rendering sanitizes raw HTML and keeps dangerous links inert, so uploaded
 markup is displayed as content rather than executed or navigated as active
@@ -291,13 +350,17 @@ filename-based safeguard, not a content scanner: it does not detect credentials
 or other secrets embedded in HTML, Markdown, or arbitrary files, and custom
 private-key filenames may not match these patterns.
 
-HTML files served from a ZIP use `Content-Security-Policy: sandbox
-allow-scripts allow-top-navigation-by-user-activation` without
+HTML files served from a ZIP use an opaque sandbox without
 `allow-same-origin`; assets receive a matching MIME type and
-`X-Content-Type-Options: nosniff`. Relative links remain within the published
-site, including links from nested pages back to its root. Clicked links to
-same-origin `/p/` artifacts navigate the top-level page. A leading `/` still
-refers to the service origin root; use relative URLs for ZIP-internal links.
+`X-Content-Type-Options: nosniff`. The retained revision preview adds the
+`sandbox allow-scripts` policy and keeps the trusted shell at the top level.
+Relative links stay within the pinned site when their resolved path remains
+inside it, including links from nested pages back to its root. When publisher
+CSP allows the service navigation bridge, a same-origin `/p/` link from the
+preview is a shell suggestion and opens after confirmation.
+The legacy direct embedded route retains
+`allow-top-navigation-by-user-activation`. A leading `/` still refers to the
+service origin root; use relative URLs for ZIP-internal links.
 SVG, XHTML, and XML files receive a script-disabled CSP sandbox when served as
 documents, including on public preview, embedded-content, and authenticated
 extracted-file routes. Files without a recognized MIME type use
@@ -557,10 +620,13 @@ REST HTML and Markdown bodies are limited to 5 MiB. ZIP uploads are limited to
 to 1 MiB; larger and binary transfers use the REST routes. These bounds limit
 individual uploads and inline responses, not total volume size.
 
-Uploaded HTML and ZIP HTML run with `Content-Security-Policy: sandbox
-allow-scripts allow-top-navigation-by-user-activation` and without
-`allow-same-origin`. AIDrop artifact links clicked in the preview navigate the
-top-level page; fragment and ordinary relative links stay within the preview.
+HTML and ZIP content displayed in the retained review shell runs with
+`Content-Security-Policy: sandbox allow-scripts` and without
+`allow-same-origin`. The legacy direct embedded route retains
+`allow-top-navigation-by-user-activation`. AIDrop cross-artifact links shown
+by the review shell require confirmation before changing the displayed
+artifact. Fragment and ordinary relative links stay within the pinned preview
+when they resolve inside it.
 Markdown is rendered with raw HTML sanitized and dangerous links disabled.
 This keeps published content isolated from the AI Drop management origin;
 pages that require same-origin browser APIs will not work as ordinary

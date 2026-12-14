@@ -183,8 +183,8 @@ func TestPlantUMLRendererFrameIsSandboxedAndLocallyBound(t *testing.T) {
 	if got := response.Header().Get("Cache-Control"); got != "no-store" {
 		t.Errorf("PlantUML frame Cache-Control=%q, want no-store", got)
 	}
-	if got := response.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
-		t.Errorf("PlantUML frame X-Frame-Options=%q, want SAMEORIGIN", got)
+	if got := response.Header().Get("X-Frame-Options"); got != "" {
+		t.Errorf("PlantUML frame X-Frame-Options=%q, want unset so it can render inside an opaque Markdown preview", got)
 	}
 	if got := response.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 		t.Errorf("PlantUML frame X-Content-Type-Options=%q, want nosniff", got)
@@ -388,7 +388,7 @@ func TestAIDropArtifactLinksFromPreviewNavigateTopLevel(t *testing.T) {
 
 	viewer := performRequest(handler, http.MethodGet, "/p/demo/workflow-controller/", "", "", nil)
 	if viewer.Code != http.StatusOK || !strings.Contains(viewer.Body.String(), `sandbox="allow-scripts allow-top-navigation-by-user-activation"`) {
-		t.Fatalf("controller viewer status=%d body=%s; want sandboxed content with user-activated top navigation", viewer.Code, viewer.Body.String())
+		t.Fatalf("legacy controller viewer status=%d body=%s; want user-activated top navigation", viewer.Code, viewer.Body.String())
 	}
 	if got := viewer.Header().Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
 		t.Errorf("controller viewer CSP=%q, want frame-ancestors protection", got)
@@ -466,7 +466,8 @@ func TestHTMLPublishViewUpdateSourceMetadataDelete(t *testing.T) {
 	if strings.Contains(viewed.Body.String(), token) {
 		t.Error("viewer page leaked the management bearer token")
 	}
-	for _, want := range []string{`href="/">Home</a>`, `href="/p/demo/">demo</a>`, `src="/_aidrop/content/demo/homepage/"`, `sandbox="allow-scripts allow-top-navigation-by-user-activation"`} {
+	for _, want := range []string{`href="/">Home</a>`, `href="/p/demo/">demo</a>`,
+		`src="/_aidrop/content/demo/homepage/"`, `sandbox="allow-scripts allow-top-navigation-by-user-activation"`} {
 		if !strings.Contains(viewed.Body.String(), want) {
 			t.Errorf("public viewer does not contain %q: %s", want, viewed.Body.String())
 		}
@@ -875,7 +876,7 @@ func TestSiteFileServingPolicyCoversPublicEmbeddedAndAuthenticatedRoutes(t *test
 	assertPublicArtifactCORSHeaders(t, module)
 	root := performRequest(handler, http.MethodGet, "/p/demo/site/", "", "", nil)
 	if root.Code != http.StatusOK || !strings.Contains(root.Body.String(), `sandbox="allow-scripts allow-top-navigation-by-user-activation"`) {
-		t.Errorf("ZIP viewer status=%d body=%q; want the existing isolated HTML preview", root.Code, root.Body.Bytes())
+		t.Errorf("legacy ZIP viewer status=%d body=%q; want user-activated top navigation", root.Code, root.Body.Bytes())
 	}
 }
 
@@ -1024,8 +1025,8 @@ func TestMarkdownPublishRenderSourceAndUpdate(t *testing.T) {
 	if got := view.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
 		t.Errorf("Markdown public Content-Type=%q, want text/html", got)
 	}
-	if got := view.Header().Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'none'") || !strings.Contains(got, "script-src 'self' 'unsafe-inline'") {
-		t.Errorf("Markdown public CSP=%q, want the restrictive policy with same-origin Mermaid and inline source-view scripts", got)
+	if got := view.Header().Get("Content-Security-Policy"); !strings.Contains(got, "script-src 'self'") || !strings.Contains(got, "frame-ancestors 'none'") {
+		t.Errorf("Markdown shared-shell CSP=%q, want service script and frame-ancestor protection", got)
 	}
 	for _, want := range []string{
 		"<h1>Release report</h1>",
@@ -1048,7 +1049,7 @@ func TestMarkdownPublishRenderSourceAndUpdate(t *testing.T) {
 		t.Error("Markdown page refers to an external Mermaid service")
 	}
 	if got := view.Header().Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'none'") || !strings.Contains(got, "frame-ancestors 'none'") {
-		t.Errorf("Markdown CSP=%q, want restrictive service page policy", got)
+		t.Errorf("legacy Markdown CSP=%q, want restrictive standalone policy", got)
 	}
 	if encoded := base64.StdEncoding.EncodeToString(original); !strings.Contains(view.Body.String(), `value="`+encoded+`"`) {
 		t.Error("public source view does not contain exact source bytes")
@@ -1072,7 +1073,7 @@ func TestMarkdownPublishRenderSourceAndUpdate(t *testing.T) {
 	}
 	view = performRequest(handler, http.MethodGet, publicPath, "", "", nil)
 	if view.Code != http.StatusOK || !strings.Contains(view.Body.String(), "<h1>Updated report</h1>") || strings.Contains(view.Body.String(), "<h1>Release report</h1>") {
-		t.Errorf("public Markdown page after update status=%d body=%s", view.Code, view.Body.String())
+		t.Errorf("public Markdown after update status=%d body=%s", view.Code, view.Body.String())
 	}
 	source = performRequest(handler, http.MethodGet, path+"/source", token, "", nil)
 	if source.Code != http.StatusOK || !bytes.Equal(source.Body.Bytes(), updatedSource) {

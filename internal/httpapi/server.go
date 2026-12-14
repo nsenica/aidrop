@@ -60,6 +60,8 @@ func NewHandler(cfg config.Config, repository *storage.Repository) http.Handler 
 	mux.Handle("/api/v1/", s.managementCORS(s.authenticate(http.StripPrefix("/api/v1", management))))
 	mux.Handle("/mcp", s.mcpCORS(s.authenticate(newMCPHTTPHandler(s))))
 	mux.HandleFunc("GET /assets/mermaid.tiny.min.js", s.mermaidJavaScript)
+	mux.HandleFunc("GET /assets/markdown-selection.mjs", s.markdownSelectionJavaScript)
+	mux.HandleFunc("GET /assets/review-shell.js", s.reviewShellAsset)
 	mux.HandleFunc("GET /assets/plantuml-frame.html", s.plantUMLRenderer)
 	mux.HandleFunc("GET /assets/plantuml/{version}/{asset}", s.plantUMLAsset)
 	mux.HandleFunc("GET /_aidrop/meta/{project}/{artifact}", s.latestIdentity)
@@ -90,6 +92,19 @@ func (s *server) mermaidJavaScript(w http.ResponseWriter, r *http.Request) {
 	writeJavaScriptAsset(w, r, script, s.mermaidGzip)
 }
 
+func (s *server) markdownSelectionJavaScript(w http.ResponseWriter, r *http.Request) {
+	script := mdview.SelectionJavaScript()
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Length", strconv.Itoa(len(script)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(script)
+	}
+}
+
 func (s *server) plantUMLRenderer(w http.ResponseWriter, r *http.Request) {
 	page := mdview.PlantUMLRendererPage()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -97,7 +112,6 @@ func (s *server) plantUMLRenderer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", mdview.PlantUMLRendererCSP())
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
@@ -390,15 +404,15 @@ func (s *server) publicArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == basePath {
-		metadata, body, err := s.repository.GetPublicRoot(project, artifact)
+		revision, body, err := s.repository.GetLatestRevisionPublicRoot(project, artifact)
 		if err != nil {
 			writeStorageError(w, err)
 			return
 		}
-		if r.URL.Query().Get("_aidrop_content") == "1" && metadata.Format != storage.FormatMarkdown {
-			servePublicSiteFile(w, artifactEntryPoint(metadata), body, r.Method == http.MethodHead)
+		if r.URL.Query().Get("_aidrop_content") == "1" && revision.Format != storage.FormatMarkdown {
+			servePublicSiteFile(w, artifactEntryPoint(revision.Metadata), body, r.Method == http.MethodHead)
 		} else {
-			s.servePreview(w, r, metadata, body)
+			s.servePreview(w, r, revision.Metadata, body)
 		}
 		return
 	}
@@ -556,6 +570,18 @@ func servePreviewFile(w http.ResponseWriter, sitePath string, contents []byte, h
 	serveSiteFileWithPolicy(w, sitePath, contents, head, allowTopNavigation, pinned)
 }
 
+// Pinned review frames keep the trusted shell in the top-level browsing
+// context. Same-origin artifact links and text selections cross only as
+// pending, untrusted suggestions.
+func serveRevisionPreviewFile(w http.ResponseWriter, sitePath string, contents []byte, head bool) {
+	setPublicArtifactHeaders(w)
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if isHTMLPath(sitePath) {
+		contents = injectRevisionReviewBridge(contents)
+	}
+	serveSiteFileWithPolicy(w, sitePath, contents, head, false, true)
+}
+
 // Keep MIME handling and document isolation shared by public, embedded, and
 // extracted files; revision routes should use this policy as well.
 func serveSiteFileWithPolicy(w http.ResponseWriter, sitePath string, contents []byte, head, allowTopNavigation, pinned bool) {
@@ -618,8 +644,40 @@ document.addEventListener("click", function (event) {
 });
 </script>`
 
+const revisionReviewBridge = `<script data-aidrop-review-bridge>
+document.addEventListener("selectionchange", function () {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount !== 1) return;
+  const quote = selection.toString();
+  if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) return;
+  window.parent.postMessage({type:"aidrop-review-selection", anchor:{type:"live_hint", live_hint:{quote:quote}}}, "*");
+});
+document.addEventListener("click", function (event) {
+  if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const target = event.target instanceof Element ? event.target.closest("a[href]") : null;
+  if (!target || target.hasAttribute("download")) return;
+  const browsingTarget = target.getAttribute("target");
+  if (browsingTarget && browsingTarget.toLowerCase() !== "_self") return;
+  try {
+    const current = new URL(document.location.href);
+    const destination = new URL(target.href, current);
+    if (destination.origin !== current.origin || !destination.pathname.startsWith("/p/")) return;
+    event.preventDefault();
+    window.parent.postMessage({type:"aidrop-review-navigation", href:destination.href}, "*");
+  } catch (_) {}
+});
+</script>`
+
 func injectPublicArtifactNavigation(contents []byte) []byte {
 	bridge := []byte(publicArtifactNavigationBridge)
+	result := make([]byte, 0, len(contents)+len(bridge))
+	result = append(result, contents...)
+	result = append(result, bridge...)
+	return result
+}
+
+func injectRevisionReviewBridge(contents []byte) []byte {
+	bridge := []byte(revisionReviewBridge)
 	result := make([]byte, 0, len(contents)+len(bridge))
 	result = append(result, contents...)
 	result = append(result, bridge...)

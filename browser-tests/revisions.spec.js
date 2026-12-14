@@ -62,7 +62,7 @@ test('a live ZIP viewer and its relative module graph remain on R1 after R2 publ
 
   const shellResponse = await page.goto(latest);
   expect(shellResponse.headers()['x-ai-drop-revision-id']).toBe(identity.revision_id);
-  await expect(page.getByRole('link', { name: 'Link to this revision' })).toHaveAttribute('href', firstPath + '/preview/');
+  await expect(page.getByRole('link', { name: 'This revision' })).toHaveAttribute('href', firstPath + '/preview/');
   await expect(page.getByText('HTML base URLs are disabled.')).toBeVisible();
   await expect(page.locator('iframe')).toHaveAttribute('src', firstPath + '/content/');
   const frame = page.frameLocator('iframe');
@@ -124,7 +124,7 @@ test('a live ZIP viewer and its relative module graph remain on R1 after R2 publ
     'x-ai-drop-revision-id': identity.revision_id,
     'x-ai-drop-file-sha256': digest(r1.index),
     'x-ai-drop-representation': 'html-preview-v1',
-    'content-security-policy': "sandbox allow-scripts allow-top-navigation-by-user-activation; base-uri 'none'",
+    'content-security-policy': "sandbox allow-scripts; base-uri 'none'",
   });
   const module = await request.get(firstPath + '/content/js/app.mjs');
   expect(await module.text()).toBe(r1.module);
@@ -147,8 +147,9 @@ test('a live ZIP viewer and its relative module graph remain on R1 after R2 publ
     });
   }
   const review = await request.get(firstPath + '/review/stored-projection-v1');
-  expect(review.status()).toBe(501);
-  expect(await review.json()).toMatchObject({ code: 'review_unavailable' });
+  expect(review.status()).toBe(200);
+  const reviewFiles = await review.json();
+  expect(reviewFiles.files.map(file => file.file_path)).toContain('index.html');
   expect(review.headers()).toMatchObject({
     'x-ai-drop-representation': 'stored-projection-v1', 'x-ai-drop-source-sha256': digest(r1.archive),
     'x-ai-drop-revision-id': identity.revision_id, 'cache-control': 'no-store',
@@ -195,14 +196,28 @@ test('a revision-qualified Markdown preview identifies the exact, separately ava
   const prefix = revisionPath(identity.revision_id, 'notes');
   const updated = await publish(request, 'PUT', Buffer.from('# Second revision\n'), undefined, path, 'text/markdown');
   expect(updated.status()).toBe(200);
-  const rendered = await request.get(prefix + '/preview/');
-  expect(await rendered.text()).toContain('First revision');
+  const shellResponse = await request.get(prefix + '/preview/');
+  expect(await shellResponse.text()).toContain(`data-revision-id="${identity.revision_id}"`);
+  expect(shellResponse.headers()).toMatchObject({
+    'x-ai-drop-representation': 'viewer-v1',
+    'x-ai-drop-source-sha256': digest(raw), 'cache-control': 'no-store',
+    'x-ai-drop-revision-id': identity.revision_id,
+  });
+  expect(shellResponse.headers()['content-security-policy']).toContain("frame-ancestors 'none'");
+  const rendered = await request.get(prefix + '/content/');
+  const renderedBody = await rendered.text();
+  expect(renderedBody).toContain('First revision');
   expect(rendered.headers()).toMatchObject({
     'x-ai-drop-representation': 'markdown-preview-v1',
     'x-ai-drop-source-sha256': digest(raw), 'cache-control': 'no-store',
     'x-ai-drop-revision-id': identity.revision_id,
   });
-  expect(rendered.headers()['content-security-policy']).toContain("frame-ancestors 'none'");
+  expect(rendered.headers()['content-security-policy']).toContain("frame-ancestors 'self'");
+  const shell = await request.get(latest.replace(/site\/$/, 'notes/'));
+  expect(shell.status()).toBe(200);
+  expect(shell.headers()['x-ai-drop-revision-id']).toBe((await updated.json()).revision_id);
+  expect((await shell.text())).toContain('sandbox="allow-scripts"');
+  expect(renderedBody).toContain('markdown-coordinate-manifest');
   const exact = await request.get(prefix + '/source');
   expect(await exact.body()).toEqual(raw);
   expect((await request.get(prefix + '/files/index.html')).status()).toBe(404);
@@ -231,7 +246,7 @@ test('standalone viewers explain the disabled base URL while the legacy embed st
     await page.goto(viewer);
     await expect(page.getByText('HTML base URLs are disabled.')).toBeVisible();
     await expect(page.getByText('root-relative or absolute URLs can leave this revision.')).toBeVisible();
-    await expect(page.locator('iframe')).toHaveAttribute('sandbox', 'allow-scripts allow-top-navigation-by-user-activation');
+    await expect(page.locator('iframe')).toHaveAttribute('sandbox', 'allow-scripts');
     await expect(page.locator('iframe')).toHaveAttribute('src', pinned + '/content/');
     const image = frame.getByRole('img', { name: 'Base logo' });
     expect(await image.evaluate((img) => new URL(img.baseURI).pathname)).toBe(pinned + '/content/');
