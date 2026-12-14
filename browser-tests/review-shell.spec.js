@@ -202,26 +202,42 @@ test('the shared shell keeps R1 context, drafts and explicit writes through host
   await expect(page.locator('#source-file option[value="index.html"]')).toHaveCount(1);
   await delayedIndexProjection;
   await page.getByLabel('HTML file').selectOption('race.html');
-  await expect(page.locator('#projection-text')).toContainText('Alternate stored source text.');
+  await expect(page.locator('#projection-selection')).toHaveText(/Alternate stored source text\./);
   releaseIndexProjection();
   await delayedIndexResponse;
-  await expect(page.locator('#projection-text')).toContainText('Alternate stored source text.');
+  await expect(page.locator('#projection-selection')).toHaveText(/Alternate stored source text\./);
   await expect(page.locator('#projection-meta')).toContainText('race.html');
   await page.getByLabel('HTML file').selectOption('index.html');
-  await expect(page.locator('#projection-text')).toContainText('Stored source quote café 😀.');
+  await expect(page.locator('#projection-selection')).toHaveText(/Stored source quote café 😀\./);
   await page.getByLabel('Name for the next draft').fill('Reviewer Two');
   await page.getByLabel('Kind for the next draft').selectOption('human');
-  await page.locator('#projection-text p').filter({ hasText: 'Stored source quote' }).evaluate(element => {
+  await page.locator('#projection-selection').evaluate((element, quote) => {
+    const start = element.textContent.indexOf(quote);
+    if (start < 0) throw new Error('stored quote is missing from the projection');
     const range = document.createRange();
-    range.selectNodeContents(element);
+    range.setStart(element.firstChild, start);
+    range.setEnd(element.firstChild, start + quote.length);
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    element.parentElement.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-  });
+    element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+  }, 'Stored source quote café 😀.');
   await expect(page.locator('#selection-suggestion')).toBeVisible();
   await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
   await expect(page.locator('#selection-details')).toContainText(r1.revision_id.slice(0, 12));
+  await page.waitForTimeout(100);
+  await child.evaluate(() => parent.postMessage({
+    type: 'aidrop-review-selection',
+    anchor: { type: 'live_hint', live_hint: { quote: 'Untrusted live replacement.' } },
+  }, '*'));
+  await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
+  await expect(page.locator('#selection-quote')).toHaveText('Stored source quote café 😀.');
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeVisible();
+  await page.waitForTimeout(100);
+  await child.evaluate(() => parent.postMessage({ type: 'aidrop-review-selection-unavailable', reason: 'selection_too_large' }, '*'));
+  await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
+  await expect(page.locator('#selection-quote')).toHaveText('Stored source quote café 😀.');
+  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeVisible();
   await page.getByRole('button', { name: 'Use this selection' }).click();
   await expect(page.locator('#draft-origin')).toContainText('as Reviewer Two (human)');
   await expect(page.locator('#draft-origin')).toContainText(r1.revision_id.slice(0, 12));
@@ -239,6 +255,14 @@ test('the shared shell keeps R1 context, drafts and explicit writes through host
       await route.fulfill({ status: 502, contentType: 'text/plain', body: 'Bad gateway after the upstream write.' });
       return;
     }
+    if (intercepted === 2) {
+      await route.fulfill({
+        status: 429,
+        contentType: 'application/json',
+        body: JSON.stringify({ code: 'feedback_overloaded', message: 'feedback capacity is busy; retry after the indicated delay' }),
+      });
+      return;
+    }
     await route.continue();
   });
   await page.getByRole('button', { name: 'Send' }).click();
@@ -246,9 +270,13 @@ test('the shared shell keeps R1 context, drafts and explicit writes through host
   await page.locator('#comment-body').fill('Newer edit remains after the saved send.');
   await expect(page.getByRole('button', { name: 'Retry saved send' })).toBeVisible();
   await page.getByRole('button', { name: 'Retry saved send' }).click();
+  await expect(page.locator('#retry-status')).toContainText('temporarily busy');
+  await expect(page.getByRole('button', { name: 'Retry saved send' })).toBeVisible();
+  await page.getByRole('button', { name: 'Retry saved send' }).click();
   await expect(page.locator('#retry-status')).toContainText('Newer edits remain');
-  expect(apiRequests).toHaveLength(2);
+  expect(apiRequests).toHaveLength(3);
   expect(apiRequests[0]).toEqual(apiRequests[1]);
+  expect(apiRequests[0]).toEqual(apiRequests[2]);
   expect(apiRequests[0]).toMatchObject({
     artifact_id: r1.artifact_id,
     revision_id: r1.revision_id,
@@ -844,16 +872,19 @@ test('strict publisher CSP falls back to paged trusted source on a narrow keyboa
   await page.waitForTimeout(150);
   await expect(page.locator('#selection-suggestion')).toBeHidden();
   await page.getByLabel('HTML file').selectOption('strict.html');
-  await expect(page.locator('#projection-text')).toContainText('Stored strict source.');
+  await expect(page.locator('#projection-selection')).toHaveText(/Stored strict source\./);
   await expect(page.locator('#projection-meta')).toContainText('strict.html');
-  await page.locator('#projection-text p').last().evaluate(element => {
+  await page.locator('#projection-selection').evaluate((element, quote) => {
+    const start = element.textContent.lastIndexOf(quote);
+    if (start < 0) throw new Error('stored quote is missing from the projection');
     const range = document.createRange();
-    range.selectNodeContents(element);
+    range.setStart(element.firstChild, start);
+    range.setEnd(element.firstChild, start + quote.length);
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    element.parentElement.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-  });
+    element.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+  }, 'Stored strict source.');
   await expect(page.locator('#selection-suggestion')).toBeVisible();
   await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
   await page.getByRole('button', { name: 'Use this selection' }).click();
@@ -869,6 +900,39 @@ test('strict publisher CSP falls back to paged trusted source on a narrow keyboa
   const unavailable = await request.get(`${revision('policy', identity.revision_id)}/review/stored-projection-v1?file_path=index.html`);
   expect(unavailable.status()).toBe(503);
   expect(await unavailable.json()).toMatchObject({ code: 'stored_projection_unavailable' });
+});
+
+test('stored projection can be selected and confirmed with keyboard input', async ({ page, request }) => {
+  const identity = await publish(request, 'keyboard-source', 'POST', {
+    'index.html': '<!doctype html><html><body><p>Keyboard source quote.</p></body></html>',
+  });
+  await page.goto(latest('keyboard-source'));
+  await page.getByRole('button', { name: 'Comments' }).click();
+  await page.locator('#stored-source summary').click();
+  const selection = page.getByRole('textbox', { name: 'Read-only stored text from index.html' });
+  await expect(selection).toBeVisible();
+  await selection.focus();
+  await page.keyboard.press('Control+Home');
+  await page.keyboard.press('Shift+End');
+  await expect(selection).toBeFocused();
+  expect(await selection.evaluate(element => window.getSelection().toString())).toBe('Keyboard source quote.');
+  await expect(selection).toHaveText('Keyboard source quote.');
+  await page.keyboard.press('x');
+  await expect(selection).toHaveText('Keyboard source quote.');
+  await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
+  await expect(page.locator('#selection-quote')).toHaveText('Keyboard source quote.');
+  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await expect(page.locator('#draft-origin')).toContainText('index.html');
+  await page.locator('#comment-body').fill('Keyboard selected the stored source.');
+  await page.getByRole('button', { name: 'Send' }).click();
+  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+
+  const saved = await feedbackSnapshot(request, 'keyboard-source', identity.revision_id);
+  expect(saved.summary).toMatchObject({ thread_count: 1, comment_count: 1 });
+  expect(saved.threads[0].thread.context.anchor).toMatchObject({
+    type: 'stored_projection',
+    stored_projection: { file_path: 'index.html', quote: 'Keyboard source quote.' },
+  });
 });
 
 test('local-storage failure keeps Anonymous/unknown drafting available and attribution snapshots per draft', async ({ browser, request }) => {

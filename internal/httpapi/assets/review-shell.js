@@ -37,6 +37,7 @@
     pendingAnchor: null,
     pendingNavigation: "",
     projection: null,
+    projectionDisplayBlocks: [],
     selectedThread: null,
     projectionFilesLoaded: false,
     projectionAfter: null,
@@ -323,9 +324,11 @@
     draftOrigin.textContent = `${draft.mode === "reply" ? `Reply to ${draft.threadId.slice(0, 12)}` : threadLabel({context:{anchor:draft.anchor}})} · ${formatRevision(draft.context)} · as ${draft.author.author_name || "Anonymous"} (${draft.author.author_kind || "unknown"})`;
     sendButton.disabled = draft.inFlight;
     sendButton.textContent = draft.pendingIntent ? "Retry saved send" : "Send";
-    retryStatus.textContent = draft.pendingIntent && draft.body !== draft.pendingIntent.body
-      ? "The saved send may have reached the service. Retry it first; the newer edit will remain afterward."
-      : draft.pendingIntent ? (draft.notice || "The saved send is retained with the same operation ID.") : draft.notice;
+    if (draft.pendingIntent && draft.body !== draft.pendingIntent.body) {
+      retryStatus.textContent = `${draft.notice || "The saved send may have reached the service."} The newer edit will remain after retry.`;
+    } else {
+      retryStatus.textContent = draft.pendingIntent ? (draft.notice || "The saved send is retained with the same operation ID.") : draft.notice;
+    }
   }
 
   draftBody.addEventListener("input", () => {
@@ -398,6 +401,10 @@
     suggestion.hidden = false;
   }
 
+  function hasPendingStoredProjection() {
+    return state.pendingAnchor && state.pendingAnchor.anchor.type === "stored_projection";
+  }
+
   confirmSelection.addEventListener("click", () => {
     if (!state.pendingAnchor) return;
     const pending = state.pendingAnchor;
@@ -430,6 +437,7 @@
     if (event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
       if (now - lastUnavailableAt < 80) return;
       lastUnavailableAt = now;
+      if (hasPendingStoredProjection()) return;
       showSelectionUnavailable("This live selection exceeds the supported 1,500-byte limit. Select a shorter range, choose text from Review trusted stored text (A), or use Comment on this revision.");
       return;
     }
@@ -438,6 +446,7 @@
     if (event.data.type === "aidrop-review-selection") {
       const anchor = messageAnchor(event.data.anchor);
       if (!anchor) return;
+      if (hasPendingStoredProjection()) return;
       const label = anchor.type === "live_hint" ? "Unverified live selection (hint only)" :
         anchor.type === "markdown_source" ? "Original Markdown source (server checks exact bytes)" :
         "Rendered Markdown selection (server checks the mapping)";
@@ -519,6 +528,7 @@
     if (sourceDetails) {
       sourceDetails.hidden = next.format === "text/markdown";
       state.projection = null;
+      state.projectionDisplayBlocks = [];
       state.projectionFilesLoaded = false;
       state.projectionAfter = null;
       sourceFile.replaceChildren();
@@ -590,6 +600,8 @@
     const selected = {...state.context};
     const filePath = sourceFile.value;
     const generation = ++state.projectionGeneration;
+    state.projection = null;
+    state.projectionDisplayBlocks = [];
     projectionText.replaceChildren();
     projectionMeta.textContent = "Loading bounded stored text…";
     const base = state.context.revisionURL.replace(/\/preview\/$/, "");
@@ -599,13 +611,30 @@
       const projection = await readJSON(url.pathname + url.search);
       if (generation !== state.projectionGeneration || !sameRevision(selected, state.context) || sourceFile.value !== filePath) return;
       state.projection = projection;
-      projection.blocks.forEach(block => {
-        const paragraph = document.createElement("p");
-        paragraph.dataset.start = String(block.start);
-        paragraph.dataset.end = String(block.end);
-        paragraph.textContent = block.text;
-        projectionText.append(paragraph);
+      let value = "";
+      state.projectionDisplayBlocks = projection.blocks.map((block, index) => {
+        if (index > 0) value += "\n\n";
+        const displayStart = value.length;
+        value += block.text;
+        return {displayStart, displayEnd: value.length, start: block.start, end: block.end};
       });
+      const selectionArea = document.createElement("div");
+      selectionArea.id = "projection-selection";
+      selectionArea.contentEditable = "true";
+      selectionArea.tabIndex = 0;
+      selectionArea.setAttribute("role", "textbox");
+      selectionArea.setAttribute("aria-readonly", "true");
+      selectionArea.setAttribute("aria-multiline", "true");
+      selectionArea.spellcheck = false;
+      selectionArea.setAttribute("aria-label", `Read-only stored text from ${projection.file_path || "standalone HTML"}`);
+      selectionArea.textContent = value;
+      selectionArea.addEventListener("beforeinput", event => event.preventDefault());
+      for (const eventName of ["paste", "cut", "drop"]) {
+        selectionArea.addEventListener(eventName, event => event.preventDefault());
+      }
+      selectionArea.addEventListener("mouseup", captureProjectionSelection);
+      selectionArea.addEventListener("keyup", captureProjectionSelection);
+      projectionText.replaceChildren(selectionArea);
       projectionMeta.textContent = `Stored file: ${projection.file_path || "standalone HTML"} · ${formatRevision(selected)} · SHA-256 ${projection.file_sha256} · ${projection.mapping_version} · ${projection.units} · server validates on send.`;
       if (!projection.blocks.length) projectionMeta.textContent += " No supported prose was found; use a live hint or revision comment.";
     } catch (error) {
@@ -620,8 +649,6 @@
     document.getElementById("load-source").addEventListener("click", loadProjection);
     sourceFile.addEventListener("change", loadProjection);
     document.getElementById("load-more-files").addEventListener("click", () => loadProjectionFilesPage());
-    projectionText.addEventListener("mouseup", captureProjectionSelection);
-    projectionText.addEventListener("keyup", captureProjectionSelection);
   }
 
   async function loadProjectionFilesPage() {
@@ -637,17 +664,20 @@
     return range.toString().length;
   }
 
-  function captureProjectionSelection() {
+  function captureProjectionSelection(event) {
     if (!state.projection) return;
+    const selectionArea = event.currentTarget;
+    if (!(selectionArea instanceof HTMLElement) || selectionArea.id !== "projection-selection") return;
     const selection = window.getSelection();
     if (!selection || selection.rangeCount !== 1) return;
     const range = selection.getRangeAt(0);
-    const blockElement = range.startContainer.nodeType === Node.ELEMENT_NODE ? range.startContainer : range.startContainer.parentElement;
-    const block = blockElement && blockElement.closest("p[data-start]");
-    const endElement = range.endContainer.nodeType === Node.ELEMENT_NODE ? range.endContainer : range.endContainer.parentElement;
-    const endBlock = endElement && endElement.closest("p[data-start]");
-    if (!block || !projectionText.contains(range.endContainer) || endBlock !== block) {
-      projectionMeta.textContent = "This selection spans unsupported stored-text blocks. Select within one paragraph, choose another file, or use a confirmed live hint or revision comment.";
+    if (!selectionArea.contains(range.startContainer) || !selectionArea.contains(range.endContainer)) return;
+    const displayStart = rangeOffset(selectionArea, range.startContainer, range.startOffset);
+    const displayEnd = rangeOffset(selectionArea, range.endContainer, range.endOffset);
+    if (displayStart === displayEnd) return;
+    const block = state.projectionDisplayBlocks.find(item => displayStart >= item.displayStart && displayEnd <= item.displayEnd);
+    if (!block) {
+      projectionMeta.textContent = "This selection spans unsupported stored-text blocks. Select within one block, choose another file, or use a confirmed live hint or revision comment.";
       return;
     }
     const quote = selection.toString();
@@ -655,9 +685,9 @@
       projectionMeta.textContent = "This selection is empty or longer than the supported limit. Choose a smaller selection or use a confirmed live hint or revision comment.";
       return;
     }
-    const start = Number(block.dataset.start) + rangeOffset(block, range.startContainer, range.startOffset);
-    const end = Number(block.dataset.start) + rangeOffset(block, range.endContainer, range.endOffset);
-    if (start >= end) return;
+    const start = block.start + displayStart - block.displayStart;
+    const end = block.start + displayEnd - block.displayStart;
+    if (start >= end || end > block.end) return;
     const file = state.projection;
     const anchor = {type: "stored_projection", stored_projection: {
       file_path: file.file_path, file_sha256: file.file_sha256, mapping_version: file.mapping_version,
@@ -721,7 +751,10 @@
       refreshFeedback();
     } catch (error) {
       draft.inFlight = false;
-      if (error instanceof TypeError || error.status >= 500 || error.status === 408 || error.code === "feedback_outcome_uncertain" || error.code === "feedback_timeout" || error.code === "network_error") {
+      if (error.status === 429 || error.code === "feedback_overloaded") {
+        draft.pendingIntent = intent;
+        draft.notice = "Feedback is temporarily busy. Retry the saved request with the same operation ID.";
+      } else if (error instanceof TypeError || error.status >= 500 || error.status === 408 || error.code === "feedback_outcome_uncertain" || error.code === "feedback_timeout" || error.code === "network_error") {
         draft.pendingIntent = intent;
         draft.notice = "The result is uncertain. Retry the saved request with the same operation ID.";
       } else {

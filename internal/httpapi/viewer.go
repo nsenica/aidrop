@@ -80,9 +80,9 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     textarea { min-height: 7rem; resize: vertical; }
     .form-actions { display: flex; flex-wrap: wrap; gap: 7px; }
     details summary { cursor: pointer; color: #394a66; font-weight: 650; }
-    #projection-text { max-height: 18rem; overflow: auto; padding: 8px; border: 1px solid #e2e8f0; border-radius: 7px; background: #fafbfd; }
-    #projection-text p { margin: 0; padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-    #projection-text p + p { border-top: 1px dashed #dfe5ed; }
+    #projection-text { max-height: 18rem; overflow: auto; }
+    #projection-selection { min-height: 7rem; max-height: 16rem; overflow: auto; padding: 8px; border: 1px solid #e2e8f0; border-radius: 7px; background: #fafbfd; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #projection-selection:focus { outline: 2px solid #617dcc; outline-offset: 2px; }
     #projection-meta { color: #5c6b83; font-size: .73rem; overflow-wrap: anywhere; }
     .new-revision-notice { color: #715515; }
     @media (max-width: 900px) {
@@ -166,8 +166,8 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
           <p class="muted">Service-generated text from the independently chosen file and this pinned revision. It describes stored source, not the live page.</p>
       <div class="source-controls form-grid"><label for="source-file">HTML file<select id="source-file"><option value="">Loading available files…</option></select></label><div class="form-actions"><button id="load-source" type="button">Load stored text</button><button id="load-more-files" type="button" hidden>Load more files</button></div></div>
           <p id="projection-meta"></p>
-          <div id="projection-text" tabindex="0" aria-label="Trusted stored text selection"></div>
-          <p class="muted">Select text here, then confirm the candidate. The server validates the stored coordinates when you send.</p>
+      <div id="projection-text"></div>
+          <p class="muted">Focus the read-only text area and use Shift+Arrow keys, or select with the mouse. Then confirm the candidate. The server validates the stored coordinates when you send.</p>
         </details>
       </aside>
     </div>
