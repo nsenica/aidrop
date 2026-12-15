@@ -32,6 +32,9 @@
   const sourceFile = document.getElementById("source-file");
   const projectionText = document.getElementById("projection-text");
   const projectionMeta = document.getElementById("projection-meta");
+  const quoteEntry = document.getElementById("quote-entry");
+  const quoteInput = document.getElementById("quote-input");
+  const quoteError = document.getElementById("quote-error");
 
   const state = {
     context: readContext(shell),
@@ -52,6 +55,7 @@
     threadRequest: null,
     commentRequest: null,
     projectionGesture: null,
+    quoteInputs: new Map(),
   };
 
   history.replaceState({reviewShell: true, context: {...state.context}}, "", location.href);
@@ -176,19 +180,55 @@
   function threadLabel(thread) {
     const anchor = thread.context && thread.context.anchor ? thread.context.anchor : {type: "revision_only"};
     if (anchor.type === "stored_projection") return `Stored source · ${anchor.stored_projection.file_path || "standalone HTML"}`;
-    if (anchor.type === "live_hint") return "Unverified live hint";
+    if (anchor.type === "live_hint") return "Unverified quote";
     if (anchor.type === "markdown_source") return "Markdown source selection";
     if (anchor.type === "markdown_rendered") return "Rendered Markdown selection";
     return "Revision comment";
   }
 
   function formatRevision(context) {
-    return `${context.project}/${context.artifact} · ${context.revisionId.slice(0, 12)}`;
+    return `${context.project}/${context.artifact} · ${context.revisionId}`;
   }
 
   function sameRevision(left, right) {
     return left && right && left.artifactId === right.artifactId && left.revisionId === right.revisionId;
   }
+
+  const utf8Bytes = value => new TextEncoder().encode(value).length;
+  const quoteKey = context => `${context.artifactId}:${context.revisionId}`;
+
+  function quoteProblem(value) {
+    if (!value.trim()) return "Enter a quote before reviewing it.";
+    if (utf8Bytes(value) > 1500) return "The quote exceeds 1,500 UTF-8 bytes. Shorten it before confirming.";
+    if (utf8Bytes(JSON.stringify({type: "live_hint", live_hint: {quote: value}})) > 2048) return "The serialized context exceeds 2,048 bytes. Shorten the quote.";
+    return "";
+  }
+
+  function showQuoteForContext() {
+    quoteEntry.hidden = state.context.format === "text/markdown" || !state.context.revisionId;
+    quoteInput.value = state.quoteInputs.get(quoteKey(state.context)) || "";
+    quoteError.textContent = "";
+  }
+
+  quoteInput.addEventListener("input", () => {
+    state.quoteInputs.set(quoteKey(state.context), quoteInput.value);
+    quoteError.textContent = quoteInput.value ? quoteProblem(quoteInput.value) : "";
+    if (state.pendingSelection.anchor?.type === "live_hint") setPendingSelection({status: "idle"});
+    const draft = state.drafts.find(item => item.id === state.activeDraftId);
+    if (draft?.anchor?.type === "live_hint" && sameRevision(draft.context, state.context) &&
+        draft.anchor.live_hint.quote !== quoteInput.value) {
+      draft.needsReconfirmation = true;
+      renderDraft();
+    }
+  });
+
+  document.getElementById("review-quote").addEventListener("click", () => {
+    const reason = quoteProblem(quoteInput.value);
+    quoteError.textContent = reason;
+    if (reason) { quoteInput.focus(); return; }
+    showSuggestion({type: "live_hint", live_hint: {quote: quoteInput.value}}, "Unverified quote", "Text supplied in Comments. It does not verify the active page or authorship. Confirm this full quote and pinned destination before writing and sending feedback.");
+    confirmSelection.focus();
+  });
 
   async function refreshFeedback(context = state.context) {
     if (panel.hidden) return;
@@ -268,6 +308,12 @@
     state.commentRequest = null;
     moreComments.disabled = false;
     document.getElementById("thread-title").textContent = `${threadLabel(thread)} · ${thread.state}`;
+    const anchor = thread.context?.anchor;
+    const quote = anchor?.live_hint?.quote ?? anchor?.stored_projection?.quote ?? anchor?.markdown_source?.quote ?? anchor?.markdown_rendered?.quote ?? "";
+    const contextText = document.getElementById("thread-context");
+    contextText.hidden = !quote;
+    contextText.textContent = quote;
+    document.getElementById("thread-provenance").textContent = `${threadLabel(thread)} · ${thread.revision_id || state.context.revisionId} · ${anchor?.type === "stored_projection" ? "Validated retained source; active page unverified" : anchor?.type === "live_hint" ? "Unverified quote; active page unverified" : "Pinned revision"}`;
     threadDetail.hidden = false;
     commentList.replaceChildren();
     state.commentCursor = null;
@@ -397,13 +443,14 @@
     draftSection.hidden = !draft;
     if (!draft) return;
     draftBody.value = draft.body;
-    draftOrigin.textContent = `${draft.mode === "reply" ? `Reply to ${draft.threadId.slice(0, 12)}` : threadLabel({context:{anchor:draft.anchor}})} · ${formatRevision(draft.context)} · as ${draft.author.author_name || "Anonymous"} (${draft.author.author_kind || "unknown"})`;
-    sendButton.disabled = draft.inFlight;
+    const quote = draft.anchor?.live_hint?.quote ?? draft.anchor?.stored_projection?.quote ?? draft.anchor?.markdown_source?.quote ?? draft.anchor?.markdown_rendered?.quote;
+    draftOrigin.textContent = `${draft.mode === "reply" ? `Reply to ${draft.threadId.slice(0, 12)}` : threadLabel({context:{anchor:draft.anchor}})}${quote ? ` · “${quote}”` : ""} · ${formatRevision(draft.context)} · as ${draft.author.author_name || "Anonymous"} (${draft.author.author_kind || "unknown"})`;
+    sendButton.disabled = draft.inFlight || (draft.needsReconfirmation && !draft.pendingIntent);
     sendButton.textContent = draft.pendingIntent ? "Retry saved send" : "Send";
     if (draft.pendingIntent && draft.body !== draft.pendingIntent.body) {
       retryStatus.textContent = `${draft.notice || "The saved send may have reached the service."} The newer edit will remain after retry.`;
     } else {
-      retryStatus.textContent = draft.pendingIntent ? (draft.notice || "The saved send is retained with the same operation ID.") : draft.notice;
+      retryStatus.textContent = draft.pendingIntent ? (draft.notice || "The saved send is retained with the same operation ID.") : draft.needsReconfirmation ? "The quote changed. Review and confirm it again before sending." : draft.notice;
     }
   }
 
@@ -432,13 +479,6 @@
   function normalizeChildAnchor(candidate) {
     if (!candidate || typeof candidate !== "object") return null;
     const origin = {artifact_id: state.context.artifactId, revision_id: state.context.revisionId, source_sha256: state.context.sourceSha256};
-    if ((state.context.format === "text/html" || state.context.format === "application/zip") && candidate.type === "live_hint" && candidate.live_hint && typeof candidate.live_hint.quote === "string") {
-      const live = candidate.live_hint;
-      const quote = live.quote;
-      const path = typeof live.path === "string" ? live.path.slice(0, 256) : "";
-      if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) return null;
-      return {type: "live_hint", live_hint: {quote, ...(path ? {path} : {})}};
-    }
     if (state.context.format === "text/markdown" && candidate.type === "markdown_source" && candidate.markdown_source) {
       const selection = candidate.markdown_source;
       if (selection.version !== "markdown-source-v1" || !Number.isSafeInteger(selection.start_byte) || !Number.isSafeInteger(selection.end_byte) ||
@@ -467,8 +507,7 @@
   }
 
   function showSuggestion(anchor, label, details = "") {
-    const quote = anchor.type === "live_hint" ? anchor.live_hint.quote :
-      anchor.markdown_source ? anchor.markdown_source.quote : anchor.markdown_rendered ? anchor.markdown_rendered.quote :
+    const quote = anchor.live_hint ? anchor.live_hint.quote : anchor.markdown_source ? anchor.markdown_source.quote : anchor.markdown_rendered ? anchor.markdown_rendered.quote :
       anchor.stored_projection ? anchor.stored_projection.quote : "";
     setPendingSelection({status: "available", anchor, context: {...state.context}, label, quote, details});
   }
@@ -488,6 +527,7 @@
   confirmSelection.addEventListener("click", () => {
     const pending = state.pendingSelection;
     if (pending.status !== "available" || state.projectionGesture || !sameRevision(pending.context, state.context)) return;
+    if (pending.anchor.type === "live_hint" && (quoteInput.value !== pending.anchor.live_hint.quote || quoteProblem(quoteInput.value))) return;
     if (hasPendingStoredProjection()) {
       const source = pending.anchor.stored_projection;
       if (!state.projection || source.file_path !== state.projection.file_path || source.file_sha256 !== state.projection.file_sha256) {
@@ -496,6 +536,17 @@
       }
     }
     setPendingSelection({status: "idle"});
+    if (pending.anchor.type === "live_hint") {
+      const draft = state.drafts.find(item => item.id === state.activeDraftId);
+      if (draft?.needsReconfirmation && !draft.pendingIntent && !draft.inFlight && sameRevision(draft.context, pending.context)) {
+        draft.anchor = pending.anchor;
+        draft.needsReconfirmation = false;
+        draft.operationId = operationId();
+        renderDraft();
+        draftBody.focus();
+        return;
+      }
+    }
     startDraft(pending.anchor, "create", null, pending.context);
   });
   document.getElementById("dismiss-selection").addEventListener("click", () => {
@@ -509,13 +560,12 @@
     if (anchor && anchor.type === "markdown_rendered" && anchor.markdown_rendered) {
       return normalizeChildAnchor({type: "markdown_rendered", markdown_rendered: anchor.markdown_rendered});
     }
-    if (anchor && anchor.type === "live_hint") return normalizeChildAnchor(anchor);
     return null;
   }
 
   window.addEventListener("message", event => {
     if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
-    if (event.data.type === "aidrop-review-selection-begin") {
+    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-begin") {
       if (!hasTrustedStoredSelection()) showSelectionUnavailable("Selection in progress. Complete it to review the new context, or comment on the revision.", "selecting");
       return;
     }
@@ -524,20 +574,12 @@
       if (!hasTrustedStoredSelection()) showSelectionUnavailable(`The Markdown selection is unavailable (${event.data.reason}). Choose original source or comment on the revision.`);
       return;
     }
-    if ((state.context.format === "text/html" || state.context.format === "application/zip") &&
-        event.data.type === "aidrop-review-selection-unavailable" &&
-        ["empty_selection", "interrupted_selection"].includes(event.data.reason)) {
-      if (!hasTrustedStoredSelection()) showSelectionUnavailable("The live selection did not complete. Select text again, choose trusted stored text (A), or comment on this revision.");
-      return;
-    }
-    if (event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
+    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
       if (hasTrustedStoredSelection()) return;
-      showSelectionUnavailable(state.context.format === "text/markdown"
-        ? "This Markdown selection exceeds the supported 1,500-byte limit. Select a shorter range, open the original source for a rendered selection, or comment on this revision."
-        : "This live selection exceeds the supported 1,500-byte limit. Select a shorter range, choose text from Review trusted stored text (A), or use Comment on this revision.");
+      showSelectionUnavailable("This Markdown selection exceeds the supported 1,500-byte limit. Select a shorter range, open the original source for a rendered selection, or comment on this revision.");
       return;
     }
-    if (event.data.type === "aidrop-review-selection") {
+    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection") {
       const anchor = messageAnchor(event.data.anchor);
       if (hasTrustedStoredSelection()) return;
       if (!anchor) {
@@ -548,8 +590,7 @@
         }
         return;
       }
-      const label = anchor.type === "live_hint" ? "Unverified live selection (hint only)" :
-        anchor.type === "markdown_source" ? "Original Markdown source (server checks exact bytes)" :
+      const label = anchor.type === "markdown_source" ? "Original Markdown source (server checks exact bytes)" :
         "Rendered Markdown selection (server checks the mapping)";
       showSuggestion(anchor, label, "This is a pending suggestion. The shell's selected revision remains authoritative.");
       return;
@@ -600,6 +641,7 @@
   function applyContext(next) {
     state.context = next;
     setPendingSelection({status: "idle"});
+    showQuoteForContext();
     state.projectionGesture = null;
     state.pendingNavigation = "";
     navigationSuggestion.hidden = true;
@@ -692,11 +734,11 @@
         sourceFile.append(option);
       }
       if ((page.files || []).length) await loadProjection();
-      else projectionMeta.textContent = "A stored text projection is unavailable. Use a confirmed live hint or revision comment.";
+      else projectionMeta.textContent = "Saved text is unavailable. Paste or type an unverified quote, or comment on this revision.";
     } catch (error) {
       if (generation !== state.projectionGeneration || !sameRevision(selected, state.context)) return;
       state.projectionFilesLoaded = false;
-      projectionMeta.textContent = `Stored text is unavailable: ${error.message}. Use a confirmed live hint or revision comment.`;
+      projectionMeta.textContent = `Stored text is unavailable: ${error.message}. Paste or type an unverified quote, or comment on this revision.`;
     }
   }
 
@@ -756,11 +798,11 @@
       });
       projectionText.replaceChildren(selectionArea);
       projectionMeta.textContent = `Stored file: ${projection.file_path || "standalone HTML"} · ${formatRevision(selected)} · SHA-256 ${projection.file_sha256} · ${projection.mapping_version} · ${projection.units} · server validates on send.`;
-      if (!projection.blocks.length) projectionMeta.textContent += " No supported prose was found; use a live hint or revision comment.";
+      if (!projection.blocks.length) projectionMeta.textContent += " No supported prose was found; supply a quote or comment on this revision.";
     } catch (error) {
       if (generation !== state.projectionGeneration || !sameRevision(selected, state.context) || sourceFile.value !== filePath) return;
       state.projection = null;
-      projectionMeta.textContent = `Stored text is unavailable: ${error.message}. Use a confirmed live hint or revision comment.`;
+      projectionMeta.textContent = `Stored text is unavailable: ${error.message}. Supply a quote or comment on this revision.`;
     }
   }
 
@@ -834,13 +876,13 @@
     const block = state.projectionDisplayBlocks.find(item => displayStart >= item.displayStart && displayEnd <= item.displayEnd);
     if (!block) {
       if (replacement || hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection spans unsupported blocks. Select within one block, choose another file, or comment on the revision.");
-      projectionMeta.textContent = "This selection spans unsupported stored-text blocks. Select within one block, choose another file, or use a confirmed live hint or revision comment.";
+      projectionMeta.textContent = "This selection spans unsupported stored-text blocks. Select within one block, choose another file, supply a quote, or comment on this revision.";
       return;
     }
     const quote = selection.toString();
     if (!quote.trim() || new TextEncoder().encode(quote).length > 1500) {
       if (replacement || hasPendingStoredProjection()) showSelectionUnavailable("The new stored-text selection is empty or too long. Select a smaller range or comment on the revision.");
-      projectionMeta.textContent = "This selection is empty or longer than the supported limit. Choose a smaller selection or use a confirmed live hint or revision comment.";
+      projectionMeta.textContent = "This selection is empty or longer than the supported limit. Choose a smaller selection, supply a quote, or comment on this revision.";
       return;
     }
     const start = block.start + displayStart - block.displayStart;
@@ -860,13 +902,19 @@
   async function sendActiveDraft() {
     const draft = state.drafts.find(item => item.id === state.activeDraftId);
     if (!draft || draft.inFlight) return;
+    let newIntent;
+    if (draft.needsReconfirmation && !draft.pendingIntent) {
+      retryStatus.textContent = "Review and confirm the changed quote before sending.";
+      quoteInput.focus();
+      return;
+    }
     if (!draft.pendingIntent) {
       if (!draft.body.trim()) {
         retryStatus.textContent = "Write a comment before sending.";
         draftBody.focus();
         return;
       }
-      draft.pendingIntent = {
+      newIntent = {
         operationId: draft.operationId,
         body: draft.body,
         author: {...draft.author},
@@ -876,7 +924,7 @@
         threadId: draft.threadId,
       };
     }
-    const intent = structuredClone(draft.pendingIntent);
+    const intent = structuredClone(draft.pendingIntent || newIntent);
     const payload = {
       artifact_id: intent.context.artifactId,
       revision_id: intent.context.revisionId,
@@ -889,11 +937,26 @@
     let path = `${apiBase(intent.context)}/feedback`;
     if (intent.mode === "reply") path = `${apiBase(intent.context)}/threads/${encodeURIComponent(intent.threadId)}/comments`;
     if (intent.mode === "create") payload.anchor = intent.anchor;
+    if (utf8Bytes(intent.body) > 4096) {
+      retryStatus.textContent = "The comment exceeds 4,096 UTF-8 bytes. Shorten it before sending.";
+      draftBody.focus();
+      return;
+    }
+    if (payload.anchor && utf8Bytes(JSON.stringify(payload.anchor)) > 2048) {
+      retryStatus.textContent = "The serialized context exceeds 2,048 bytes. Choose shorter context.";
+      return;
+    }
+    const requestBody = JSON.stringify(payload);
+    if (utf8Bytes(requestBody) > 8192) {
+      retryStatus.textContent = "The complete request exceeds 8,192 bytes. Shorten the comment or context.";
+      return;
+    }
+    if (!draft.pendingIntent) draft.pendingIntent = intent;
     draft.inFlight = true;
     renderDraft();
     retryStatus.textContent = "Sending…";
     try {
-      await readJSON(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)});
+      await readJSON(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: requestBody});
       draft.inFlight = false;
       draft.pendingIntent = null;
       if (draft.body === intent.body) {
@@ -936,4 +999,5 @@
   }
 
   refreshContextHint();
+  showQuoteForContext();
 })();

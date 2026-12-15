@@ -67,6 +67,8 @@ The create anchor is one of these strict typed objects:
 - `revision_only`: identifies the artifact revision without a text range.
 - `live_hint`: carries a quote and optional path or DOM hint. It remains
   unverified and does not prove which nested page or DOM state was active.
+  The HTML/ZIP Comments shell sends only a quote deliberately typed or pasted
+  by the reviewer; it does not capture native selections or send a path hint.
 - `stored_projection`: identifies a retained HTML/ZIP file by digest, mapping
   version, units, range and quote. The service validates supported selections
   against the immutable retained file through the AID-26.15 adapter. The

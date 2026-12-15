@@ -226,8 +226,9 @@ or `management_mcp`.
 
 - `revision_only` attaches to the retained revision and makes no selection
   claim.
-- `live_hint` captures the quote and optional path or DOM hint for HTML or ZIP.
-  It is explicitly unverified and `live_page_verified` is false. Storage
+- `live_hint` carries a quote and optional path or DOM hint for HTML or ZIP.
+  The Comments shell sends only a deliberately entered quote. It is explicitly
+  unverified and `live_page_verified` is false. Storage
   neither searches for matches nor resolves child paths to establish
   provenance.
 - `markdown_source` checks the pinned SHA-256, UTF-8 byte boundaries and exact

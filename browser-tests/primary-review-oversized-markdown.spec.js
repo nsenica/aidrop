@@ -21,11 +21,11 @@ test('oversized Markdown source selection retires the prior quote with a termina
     element.dispatchEvent(new Event('select'));
   }, quote.length);
   await expect(page.locator('#selection-quote')).toHaveText(quote);
-  await expect(page.getByRole('button',{name:'Use this selection'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Confirm context'})).toBeVisible();
 
   await page.keyboard.press('Control+a');
   expect(await pane.evaluate(element => element.selectionEnd - element.selectionStart)).toBe(source.length);
-  await expect(page.getByRole('button',{name:'Use this selection'})).toBeHidden();
+  await expect(page.getByRole('button',{name:'Confirm context'})).toBeHidden();
   await expect(page.locator('#selection-quote')).toBeEmpty();
   await expect(page.getByRole('button',{name:'Comment on this revision'})).toBeVisible();
   await expect(page.locator('#selection-details')).toContainText(/too long|too large|1,500|shorter/i, {timeout: 2000});
@@ -58,7 +58,7 @@ test('oversized rendered Markdown replacement ends with a source fallback', asyn
     selection.removeAllRanges();
     selection.addRange(range);
   });
-  await expect(page.getByRole('button',{name:'Use this selection'})).toBeHidden();
+  await expect(page.getByRole('button',{name:'Confirm context'})).toBeHidden();
   await expect(page.locator('#selection-quote')).toBeEmpty();
   await expect(page.locator('#selection-details')).toContainText('1,500-byte limit');
   await expect(child.getByRole('button',{name:'Open original source'})).toBeVisible();

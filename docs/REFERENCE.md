@@ -146,11 +146,16 @@ content stays in an opaque `sandbox allow-scripts` frame. It has no management
 bearer token, moderation, or deletion control. Public feedback reads and
 explicit web writes use the existing revision-bound feedback routes.
 
-Selecting content does not create a draft or send a request. A child selection
-or link is only an untrusted suggestion shown in the trusted shell. The
-reviewer confirms a selection to start a draft and presses **Send** to submit.
-HTML/ZIP live selections are labelled unverified hints; they do not prove which
-page or frame was displayed. Cross-artifact `/p/` links can be opened from the
+Selecting or copying content does not create a draft or send a request. For
+HTML and ZIP, Comments offers **Paste or type a quote**, **Choose saved text**,
+and **Comment on this revision**. The first is a deliberate, unverified quote
+bound to the selected artifact and revision. The shell shows the full text,
+basis and pinned destination before confirmation; **Send** is separate. A
+quote entered in Comments survives panel collapse and preview navigation and
+stays at its origin when the shell switches artifacts. Changing an unsent
+quote requires confirmation again. Blank or oversized quotes remain editable
+with an error; the browser reads no clipboard automatically. Native HTML/ZIP
+selection capture is deferred. Cross-artifact `/p/` links can be opened from the
 shell only after confirmation and resolve to the destination's latest
 supported preview. Supported relative links inside a ZIP remain pinned to its
 selected revision. Browser-enforced root, external, base-URL, or unsupported
@@ -192,23 +197,18 @@ An obsolete paging response cannot release a newer request or append to its list
 Network failures, request timeouts, 5xx responses, and feedback-overloaded 429
 responses keep the original intent and operation ID available for retry; a
 definite rejection is shown and leaves the draft available for correction.
-Live selections over the 1,500-byte limit retire an older live suggestion and
-show a reason with shorter-selection, stored-text, and revision-comment
-fallbacks. A pending trusted stored-text selection remains available for
-confirmation while child-frame hints arrive.
-The trusted shell withholds a live HTML/ZIP suggestion while a native selection
-gesture is in progress and offers only its completed range for confirmation.
-An empty or interrupted gesture ends with an explicit fallback. Oversized
+Supplied quotes have a 1,500 UTF-8 byte limit. Their serialized anchor has a
+2,048 byte limit, the comment body a 4,096 UTF-8 byte limit, and the complete
+request an 8,192 byte limit. A pending trusted stored-text selection remains
+available for confirmation while child-frame traffic arrives. Oversized
 Markdown rendered or original-source selections likewise retire an older
 suggestion and show the length limit with shorter-selection, original-source,
 and revision-comment options.
-The supported Chromium checks include ordinary publisher globals, widgets that
-handle mouse release, repeated selections, generated module text, and native
-selection followed by trusted confirmation and saved feedback. The injected
-bridge keeps its state private and observes normal text-selection completion
-without changing publisher event handlers. A publisher that blocks the bridge
-with CSP, stops earlier capture listeners, or uses unsupported custom selection
-behavior still needs trusted stored text or revision-only feedback.
+The Chromium checks include ordinary publisher widgets, repeated selections,
+generated module text and native selection or copy with no shell mutation.
+The injected bridge only suggests eligible cross-artifact navigation. A
+publisher that blocks it with CSP still has deliberate quote, saved-text and
+revision feedback through the trusted shell.
 
 The declared stored-text support is the bounded subset in
 [`HTML_PROJECTION.md`](HTML_PROJECTION.md). The browser tests exercise the Go
@@ -217,7 +217,7 @@ they do not constitute a dedicated screen-reader assessment. Firefox and
 WebKit are unavailable in the qualification environment. Root-relative or
 absolute ZIP URLs, `<base>`-dependent standalone HTML, SPA behavior,
 subframes, shadow DOM, unsupported encodings, and other untested browsers do
-not have a claim of pinned navigation or live selection support. The Markdown
+not have a claim of pinned navigation support. The Markdown
 selection validators are documented in
 [`MARKDOWN_COORDINATES.md`](MARKDOWN_COORDINATES.md); unsupported rendered
 ranges show a reason and offer the original source pane, with a revision

@@ -571,8 +571,7 @@ func servePreviewFile(w http.ResponseWriter, sitePath string, contents []byte, h
 }
 
 // Pinned review frames keep the trusted shell in the top-level browsing
-// context. Same-origin artifact links and text selections cross only as
-// pending, untrusted suggestions.
+// context. Same-origin artifact links cross only as untrusted suggestions.
 func serveRevisionPreviewFile(w http.ResponseWriter, sitePath string, contents []byte, head bool) {
 	setPublicArtifactHeaders(w)
 	w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -645,82 +644,6 @@ document.addEventListener("click", function (event) {
 </script>`
 
 const revisionReviewBridge = `<script data-aidrop-review-bridge>
-(() => {
-"use strict";
-let reviewGesture = "";
-let reviewTimer;
-let lastReviewQuote = "";
-let reviewInterrupted = false;
-let reviewCompletionPending = false;
-function reviewSelection() {
-  reviewCompletionPending = false;
-  const selection = window.getSelection();
-  const quote = selection && selection.rangeCount === 1 ? selection.toString() : "";
-  lastReviewQuote = quote;
-  if (!quote.trim()) {
-    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"empty_selection"}, "*");
-    return;
-  }
-  if (new TextEncoder().encode(quote).length > 1500) {
-    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"selection_too_large"}, "*");
-    return;
-  }
-  window.parent.postMessage({type:"aidrop-review-selection", terminal:true, anchor:{type:"live_hint", live_hint:{quote:quote}}}, "*");
-}
-function beginReviewSelection(kind) {
-  clearTimeout(reviewTimer);
-  reviewCompletionPending = false;
-  reviewInterrupted = false;
-  reviewGesture = kind;
-  window.parent.postMessage({type:"aidrop-review-selection-begin"}, "*");
-}
-function beginPointerSelection(event, kind) {
-  if (event.target instanceof Element && event.target.closest("a,button,input,select,textarea,summary")) return;
-  beginReviewSelection(kind);
-}
-function completeReviewSelection(kind) {
-  if (reviewGesture !== kind) return;
-  reviewGesture = "";
-  clearTimeout(reviewTimer);
-  reviewCompletionPending = true;
-  reviewTimer = setTimeout(reviewSelection, 0);
-}
-document.addEventListener("mousedown", function (event) { beginPointerSelection(event, "mouse"); }, true);
-document.addEventListener("touchstart", function (event) { beginPointerSelection(event, "touch"); }, {capture:true, passive:true});
-document.addEventListener("mouseup", function () { completeReviewSelection("mouse"); }, true);
-document.addEventListener("touchend", function () { completeReviewSelection("touch"); }, true);
-document.addEventListener("touchcancel", function () {
-  if (reviewGesture) {
-    reviewGesture = "";
-    reviewInterrupted = true;
-    clearTimeout(reviewTimer);
-    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"interrupted_selection"}, "*");
-  }
-}, true);
-document.addEventListener("keydown", function (event) {
-  const rangeKey = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key);
-  if ((event.shiftKey && rangeKey) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) beginReviewSelection("keyboard");
-}, true);
-document.addEventListener("keyup", function () { completeReviewSelection("keyboard"); }, true);
-window.addEventListener("blur", function () {
-  if (reviewGesture) {
-    reviewGesture = "";
-    reviewInterrupted = true;
-    clearTimeout(reviewTimer);
-    window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"interrupted_selection"}, "*");
-  }
-});
-document.addEventListener("selectionchange", function () {
-  if (reviewGesture || reviewInterrupted || reviewCompletionPending) return;
-  clearTimeout(reviewTimer);
-  const selection = window.getSelection();
-  const quote = selection && selection.rangeCount === 1 ? selection.toString() : "";
-  if (quote === lastReviewQuote) return;
-  window.parent.postMessage({type:"aidrop-review-selection-begin"}, "*");
-  reviewTimer = setTimeout(reviewSelection, 80);
-});
-})();
-// Navigation remains independent of selection capture and its terminal outcome.
 (() => {
 "use strict";
 document.addEventListener("click", function (event) {

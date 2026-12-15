@@ -199,12 +199,12 @@ test('native stored replacement released outside the pane retires the prior quot
   await dragStored(page, pane, 'Second stored passage.', 'Third stored passage.', true);
   expect(await page.evaluate(() => String(getSelection()))).toMatch(/Second stored passage\.\s+Third stored passage\./);
   await expect(page.locator('#selection-label')).toHaveText('Selection unavailable');
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
 
   await page.evaluate(() => getSelection().removeAllRanges());
   await dragStored(page, pane, 'Second stored passage.', 'Second stored passage.');
   await expect(page.locator('#selection-quote')).toHaveText('Second stored passage.');
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await page.locator('#comment-body').fill('Confirmed draft stays on the second passage.');
   const interrupted = await storedEdge(pane, 'Earlier stored quote.', false);
   await page.mouse.move(interrupted.x, interrupted.y);
@@ -212,10 +212,10 @@ test('native stored replacement released outside the pane retires the prior quot
   await page.evaluate(() => window.dispatchEvent(new Event('blur')));
   await page.mouse.move(interrupted.x, interrupted.y - 30);
   await page.mouse.up();
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
   await expect(page.locator('#comment-body')).toHaveValue('Confirmed draft stays on the second passage.');
   await dragStored(page, pane, 'Earlier stored quote.', 'Third stored passage.', true);
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
   await expect(page.locator('#comment-body')).toHaveValue('Confirmed draft stays on the second passage.');
   const storedSend = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/feedback'));
   await page.getByRole('button', { name: 'Send', exact: true }).click();
@@ -237,14 +237,14 @@ test('unsupported native Markdown replacement retires rendered context and offer
   await dragMarkdown(page, frame, 'Second Markdown passage.', 'Third Markdown passage.');
   await expect(frame.locator('#markdown-selection-status')).toContainText('multi_block');
   await expect(page.locator('#selection-label')).toHaveText('Selection unavailable');
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
   await frame.getByRole('button', { name: 'Open original source' }).click();
   await frame.locator('#markdown-source').evaluate(node => {
     node.setSelectionRange(0, 'Earlier Markdown quote.'.length);
     node.dispatchEvent(new Event('select'));
   });
   await expect(page.locator('#selection-quote')).toHaveText('Earlier Markdown quote.');
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await page.locator('#comment-body').fill('Source fallback after unsupported rendered selection.');
   const markdownSend = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/feedback'));
   await page.getByRole('button', { name: 'Send', exact: true }).click();
@@ -282,7 +282,7 @@ test('stored candidates expire on file changes and unsupported replacement range
   await expect(page.locator('#selection-quote')).toHaveText(quote);
   await page.getByLabel('HTML file').selectOption('race.html');
   await expect(page.locator('#projection-selection')).toContainText('Alternate stored source text.');
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
   await expect(page.locator('#comment-body')).toHaveValue('Draft survives the panel toggle.');
   await page.getByLabel('HTML file').selectOption('index.html');
   await expect(page.locator('#projection-selection')).toContainText(quote);
@@ -291,7 +291,7 @@ test('stored candidates expire on file changes and unsupported replacement range
   const textLength = await page.locator('#projection-selection').evaluate(element => element.textContent.length);
   await selectStoredText(page, 0, textLength);
   await expect(page.locator('#selection-label')).toHaveText('Selection unavailable');
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
   await expect(page.locator('#projection-meta')).toContainText('unsupported stored-text blocks');
   await expect(page.locator('#comment-body')).toHaveValue('Draft survives the panel toggle.');
   expect(await page.locator('#review-shell').getAttribute('data-revision-id')).toBe(r1.revision_id);
@@ -547,27 +547,23 @@ test('the shared shell keeps R1 context, drafts and explicit writes through host
   expect(child).toBeTruthy();
   const unicodeQuote = await selectChildText(child, '#unicode', 'unicode');
   expect(unicodeQuote).toBe('café 😀 inline');
-  await expect(page.locator('#selection-suggestion')).toBeVisible();
-  await expect(page.locator('#selection-quote')).toHaveText(unicodeQuote);
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
   await expect(page.locator('#comment-body')).toHaveValue('Keep this revision-only draft.');
   expect(await page.locator('#draft-origin').textContent()).toBe(firstDraftOrigin);
-  await page.getByRole('button', { name: 'Dismiss', exact: true }).last().click();
-
-  await page.waitForTimeout(100);
   const repeatedQuote = await selectChildText(child, '#repeat-two', 'all');
   expect(repeatedQuote).toBe('echo');
-  await expect(page.locator('#selection-quote')).toHaveText('echo');
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
   expect(await page.locator('#comment-body').inputValue()).toBe('Keep this revision-only draft.');
-  await page.getByRole('button', { name: 'Dismiss', exact: true }).last().click();
-
-  await page.waitForTimeout(100);
   const generatedQuote = await selectChildText(child, '#generated', 'all');
   expect(generatedQuote).toBe('generated R1');
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await page.locator('#quote-input').fill(generatedQuote);
+  await page.getByRole('button', { name: 'Review quote and destination' }).click();
   await expect(page.locator('#selection-quote')).toHaveText(generatedQuote);
-  await page.getByRole('button', { name: 'Use this selection' }).click();
-  await expect(page.locator('#draft-origin')).toContainText('Unverified live hint');
+  await page.getByRole('button', { name: 'Confirm context' }).click();
+  await expect(page.locator('#draft-origin')).toContainText('Unverified quote');
   expect(await page.locator('#comment-body').inputValue()).toBe('');
-  await page.locator('#comment-body').fill('Keep the live hint draft too.');
+  await page.locator('#comment-body').fill('Keep the supplied quote draft too.');
 
   const updated = await publish(request, 'site', 'PUT', reviewSite('R2'));
   expect(updated.revision_id).not.toBe(r1.revision_id);
@@ -585,18 +581,17 @@ test('the shared shell keeps R1 context, drafts and explicit writes through host
     parent.postMessage({ type: 'aidrop-review-navigation', href: 'https://outside.example/p/review-shell/other/' }, '*');
     parent.postMessage({ type: 'aidrop-review-navigation', href: `${location.origin}/api/v1/projects/review-shell/artifacts/other` }, '*');
   });
-  await expect(page.locator('#selection-quote')).toHaveText('Unique forged quote');
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
   expect(await page.locator('#navigation-suggestion').isVisible()).toBe(false);
   expect(await page.locator('#review-shell').getAttribute('data-revision-id')).toBe(r1.revision_id);
-  expect(await page.locator('#comment-body').inputValue()).toBe('Keep the live hint draft too.');
+  expect(await page.locator('#comment-body').inputValue()).toBe('Keep the supplied quote draft too.');
   await child.evaluate(() => parent.postMessage({
     type: 'aidrop-review-selection',
     anchor: { type: 'live_hint', live_hint: { quote: 'Unique forged quote', path: '/outside/namespace/page.html' } },
   }, '*'));
-  await expect(page.locator('#selection-quote')).toHaveText('Unique forged quote');
-  expect(await page.locator('#comment-body').inputValue()).toBe('Keep the live hint draft too.');
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  expect(await page.locator('#comment-body').inputValue()).toBe('Keep the supplied quote draft too.');
   expect(browserRequests.filter(item => item.method() === 'POST')).toHaveLength(0);
-  await page.getByRole('button', { name: 'Dismiss', exact: true }).last().click();
 
   await page.locator('#stored-source summary').click();
   await expect(page.locator('#source-file option[value="index.html"]')).toHaveCount(1);
@@ -632,13 +627,13 @@ test('the shared shell keeps R1 context, drafts and explicit writes through host
   }, '*'));
   await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
   await expect(page.locator('#selection-quote')).toHaveText('Stored source quote café 😀.');
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeVisible();
   await page.waitForTimeout(100);
   await child.evaluate(() => parent.postMessage({ type: 'aidrop-review-selection-unavailable', reason: 'selection_too_large' }, '*'));
   await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
   await expect(page.locator('#selection-quote')).toHaveText('Stored source quote café 😀.');
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeVisible();
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeVisible();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await expect(page.locator('#draft-origin')).toContainText('as Reviewer Two (human)');
   await expect(page.locator('#draft-origin')).toContainText(r1.revision_id.slice(0, 12));
   await page.locator('#comment-body').fill('Stored selection comment <img src=x onerror=alert(1)>');
@@ -766,9 +761,12 @@ test('a late send completion preserves a newer draft and a closed single draft r
   await page.getByLabel('Kind for the next draft').selectOption('agent');
   const frameElement = await page.locator('#artifact-frame').elementHandle();
   const child = await frameElement.contentFrame();
-  await selectChildText(child, '#unicode', 'unicode');
+  const quote = await selectChildText(child, '#unicode', 'unicode');
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await page.locator('#quote-input').fill(quote);
+  await page.getByRole('button', { name: 'Review quote and destination' }).click();
   await expect(page.locator('#selection-suggestion')).toBeVisible();
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await page.locator('#comment-body').fill('Earlier request body.');
   const earlierOrigin = await page.locator('#draft-origin').textContent();
   expect(earlierOrigin).toContain('as Earlier reviewer (agent)');
@@ -891,7 +889,7 @@ test('Back and Forward restore pinned revision context from a pinned entry after
   await expect(page.locator('#artifact-frame')).toHaveAttribute('data-content-url', `${revision('history-other', other.revision_id)}/content/`);
 });
 
-test('an oversized live selection retires the previous quote and offers trusted fallbacks', async ({ page, request }) => {
+test('oversized supplied quote stays editable and cannot be confirmed', async ({ page, request }) => {
   const longText = 'x'.repeat(1600);
   await publish(request, 'selection-limit', 'POST', {
     'index.html': `<!doctype html><html><body><p id="short">Old usable quote.</p><p id="long">${longText}</p></body></html>`,
@@ -900,20 +898,21 @@ test('an oversized live selection retires the previous quote and offers trusted 
   await page.getByRole('button', { name: 'Comments' }).click();
   const frameElement = await page.locator('#artifact-frame').elementHandle();
   const child = await frameElement.contentFrame();
-  await selectChildText(child, '#short', 'all');
+  await page.locator('#quote-input').fill('Old usable quote.');
+  await page.getByRole('button', { name: 'Review quote and destination' }).click();
   await expect(page.locator('#selection-quote')).toHaveText('Old usable quote.');
-  await page.waitForTimeout(100);
   expect(await selectChildText(child, '#long', 'all')).toBe(longText);
-  await expect(page.locator('#selection-label')).toHaveText('Selection unavailable');
-  await expect(page.locator('#selection-quote')).toBeEmpty();
-  await expect(page.getByRole('button', { name: 'Use this selection' })).toBeHidden();
-  await expect(page.locator('#selection-details')).toContainText('1,500-byte limit');
-  await expect(page.locator('#selection-details')).toContainText('Review trusted stored text (A)');
-  await expect(page.locator('#selection-details')).toContainText('Comment on this revision');
+  await expect(page.locator('#selection-quote')).toHaveText('Old usable quote.');
+  await page.locator('#quote-input').fill(longText);
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await page.getByRole('button', { name: 'Review quote and destination' }).click();
+  await expect(page.locator('#quote-input')).toHaveValue(longText);
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
+  await expect(page.locator('#quote-error')).toContainText('1,500 UTF-8 bytes');
   await expect(page.locator('#draft-section')).toBeHidden();
 });
 
-test('same-frame, outside-namespace, stale and replayed hints remain pending and cannot change saved drafts', async ({ page, request }) => {
+test('same-frame, outside-namespace, stale and replayed hints cannot change authoring or saved drafts', async ({ page, request }) => {
   const quote = 'Unique stored candidate café 😀 from R1.';
   const site = await publish(request, 'origin-boundary', 'POST', {
     'index.html': `<!doctype html><html><body><h1>Origin boundary R1</h1><p id="stored-quote">${quote}</p><p><a id="outside-link" href="/outside-namespace/review.html">Leave this revision</a></p></body></html>`,
@@ -939,11 +938,14 @@ test('same-frame, outside-namespace, stale and replayed hints remain pending and
   const child = await frameElement.contentFrame();
   await expect(child.getByRole('heading', { name: 'Origin boundary R1' })).toBeVisible();
   await selectChildText(child, '#stored-quote', 'all');
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await page.locator('#quote-input').fill(quote);
+  await page.getByRole('button', { name: 'Review quote and destination' }).click();
   await expect(page.locator('#selection-quote')).toHaveText(quote);
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await page.locator('#comment-body').fill('Keep the original uncertain draft.');
   const originalDraft = await draftPresentation(page);
-  expect(originalDraft.origin).toContain('Unverified live hint');
+  expect(originalDraft.origin).toContain('Unverified quote');
   expect(originalDraft.origin).toContain('as Original reviewer (agent)');
   expect(originalDraft.origin).toContain(site.revision_id.slice(0, 12));
 
@@ -985,13 +987,10 @@ test('same-frame, outside-namespace, stale and replayed hints remain pending and
     anchor: { type: 'live_hint', live_hint: { quote, path: '/outside/namespace/page.html' } },
   };
   await child.evaluate(message => parent.postMessage(message, '*'), forged);
-  await expect(page.locator('#selection-suggestion')).toBeVisible();
-  await expect(page.locator('#selection-label')).toContainText('Unverified live selection');
-  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
   expect(await draftPresentation(page)).toEqual(savedPresentation);
   expect(await feedbackSnapshot(request, 'origin-boundary', site.revision_id)).toEqual(savedBefore);
   expect(attempts).toEqual([savedRequest]);
-  await page.getByRole('button', { name: 'Dismiss', exact: true }).last().click();
   await page.waitForTimeout(100);
 
   await child.getByRole('link', { name: 'Leave this revision' }).click();
@@ -1004,13 +1003,10 @@ test('same-frame, outside-namespace, stale and replayed hints remain pending and
   expect(parentStorageAccess).toBe('SecurityError');
 
   await child.evaluate(message => parent.postMessage(message, '*'), forged);
-  await expect(page.locator('#selection-suggestion')).toBeVisible();
-  await expect(page.locator('#selection-label')).toContainText('Unverified live selection');
-  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
   expect(await draftPresentation(page)).toEqual(savedPresentation);
   expect(await feedbackSnapshot(request, 'origin-boundary', site.revision_id)).toEqual(savedBefore);
   expect(attempts).toEqual([savedRequest]);
-  await page.getByRole('button', { name: 'Dismiss', exact: true }).last().click();
   await page.waitForTimeout(100);
 
   const otherURL = new URL(latest('origin-other'), baseURL).toString();
@@ -1034,18 +1030,15 @@ test('same-frame, outside-namespace, stale and replayed hints remain pending and
     artifact_id: site.artifact_id,
   };
   await child.evaluate(message => parent.postMessage(message, '*'), stale);
-  await expect(page.locator('#selection-suggestion')).toBeVisible();
-  await expect(page.locator('#selection-quote')).toHaveText(quote);
-  await expect(page.locator('#selection-details')).toContainText(`Selected context: ${project}/origin-other`);
-  await expect(page.locator('#selection-details')).toContainText(other.revision_id.slice(0, 12));
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await expect(page.locator('#quote-input')).toBeEmpty();
   expect(await draftPresentation(page)).toEqual(savedPresentation);
   expect(await feedbackSnapshot(request, 'origin-boundary', site.revision_id)).toEqual(savedBefore);
   expect(attempts).toEqual([savedRequest]);
 
   await page.waitForTimeout(100);
   await child.evaluate(message => parent.postMessage(message, '*'), stale);
-  await expect(page.locator('#selection-suggestion')).toBeVisible();
-  await expect(page.locator('#selection-quote')).toHaveText(quote);
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
   expect(await draftPresentation(page)).toEqual(savedPresentation);
   expect(await feedbackSnapshot(request, 'origin-boundary', site.revision_id)).toEqual(savedBefore);
   expect(attempts).toEqual([savedRequest]);
@@ -1179,7 +1172,7 @@ test('the Markdown review shell captures server-validated rendered and exact sou
   });
   await expect(page.locator('#selection-suggestion')).toBeVisible();
   await expect(page.locator('#selection-label')).toContainText('Rendered Markdown selection');
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await page.locator('#comment-body').fill('Comment on the rendered Markdown range.');
   const renderedResponse = page.waitForResponse(response => response.url().endsWith(feedbackURL) && response.request().method() === 'POST');
   await page.getByRole('button', { name: 'Send' }).click();
@@ -1207,7 +1200,7 @@ test('the Markdown review shell captures server-validated rendered and exact sou
   }, sourceQuote);
   await expect(page.locator('#selection-suggestion')).toBeVisible();
   await expect(page.locator('#selection-label')).toContainText('Original Markdown source');
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await page.locator('#comment-body').fill('Comment on exact Markdown source bytes.');
   const sourceResponse = page.waitForResponse(response => response.url().endsWith(feedbackURL) && response.request().method() === 'POST');
   await page.getByRole('button', { name: 'Send' }).click();
@@ -1287,7 +1280,7 @@ test('strict publisher CSP falls back to paged trusted source on a narrow keyboa
   }, 'Stored strict source.');
   await expect(page.locator('#selection-suggestion')).toBeVisible();
   await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await expect(page.locator('#draft-origin')).toContainText('strict.html');
 
   const malformed = await request.get(`${revision('policy', identity.revision_id)}/content/malformed.html`);
@@ -1321,7 +1314,7 @@ test('stored projection can be selected and confirmed with keyboard input', asyn
   await expect(selection).toHaveText('Keyboard source quote.');
   await expect(page.locator('#selection-label')).toContainText('Trusted stored text selection');
   await expect(page.locator('#selection-quote')).toHaveText('Keyboard source quote.');
-  await page.getByRole('button', { name: 'Use this selection' }).click();
+  await page.getByRole('button', { name: 'Confirm context' }).click();
   await expect(page.locator('#draft-origin')).toContainText('index.html');
   await page.locator('#comment-body').fill('Keyboard selected the stored source.');
   await page.getByRole('button', { name: 'Send' }).click();
@@ -1356,7 +1349,7 @@ test('stored ZIP selection survives keyboard focus transfer through Send', async
   await page.keyboard.press('Shift+Tab');
   await expect(source).not.toBeFocused();
   await expect(page.locator('#selection-quote')).toHaveText(quote);
-  const confirm = page.getByRole('button', { name: 'Use this selection' });
+  const confirm = page.getByRole('button', { name: 'Confirm context' });
   await expect(confirm).toBeVisible();
   await reachWithKeyboard(page, confirm, 'Shift+Tab');
   await page.keyboard.press('Enter');
@@ -1395,7 +1388,7 @@ test('Markdown source selection survives keyboard focus transfer through Send', 
   await page.keyboard.press('Shift+Tab');
   await expect(source).not.toBeFocused();
   await expect(page.locator('#selection-quote')).toHaveText(quote);
-  const confirm = page.getByRole('button', { name: 'Use this selection' });
+  const confirm = page.getByRole('button', { name: 'Confirm context' });
   await expect(confirm).toBeVisible();
   await reachWithKeyboard(page, confirm, 'Shift+Tab');
   await page.keyboard.press('Enter');

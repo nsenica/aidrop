@@ -64,7 +64,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     .panel-heading h1 { margin: 0; font-size: 1.05rem; }
     .panel-section { padding-top: 10px; border-top: 1px solid #e7ebf2; }
     .panel-section h2 { margin: 0 0 8px; font-size: .9rem; }
-    .muted, .status { color: #64728a; font-size: .82rem; }
+    .muted, .status { color: #64728a; font-size: .82rem; overflow-wrap: anywhere; }
     .status { min-height: 1.2em; margin: 0; }
     .thread-list, .comments-list, .draft-list { display: grid; gap: 8px; }
     .thread-button, .draft-button { width: 100%; min-height: 0; text-align: left; overflow-wrap: anywhere; }
@@ -75,6 +75,9 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     .suggestion { padding: 10px; border: 1px solid #cbd8f2; border-radius: 9px; background: #f7f9ff; }
     .suggestion[hidden] { display: none; }
     .suggestion blockquote { max-height: 8rem; margin: 6px 0; overflow: auto; padding-left: 9px; border-left: 3px solid #8ca3df; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #thread-context { max-height: 8rem; margin: 8px 0; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #draft-origin { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #quote-entry label { display: grid; gap: 4px; color: #4a5870; font-size: .78rem; font-weight: 650; }
     .form-grid { display: grid; gap: 8px; }
     .form-grid label, .source-controls label { display: grid; gap: 4px; color: #4a5870; font-size: .78rem; font-weight: 650; }
     input, select, textarea { width: 100%; padding: 8px; border: 1px solid #d9e0eb; border-radius: 7px; background: #fff; color: #19263b; }
@@ -137,11 +140,18 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
           <p id="revision-summary" class="muted">Comments and drafts stay on the selected revision.</p>
           <button id="revision-comment" type="button">Comment on this revision</button>
         </section>
+        <section id="quote-entry" class="panel-section" aria-labelledby="quote-title" {{if or .Legacy (eq .Format "text/markdown")}}hidden{{end}}>
+          <h2 id="quote-title">Paste or type a quote</h2>
+          <p class="muted">For wording you saw in an interactive page, paste or type it here. This is an unverified quote on the selected revision, not proof of the displayed page. Describe the screen or steps in your comment. Feedback is public.</p>
+          <label for="quote-input">Unverified quote<textarea id="quote-input" aria-describedby="quote-error" spellcheck="false"></textarea></label>
+          <p id="quote-error" class="status" role="status" aria-live="polite"></p>
+          <button id="review-quote" type="button">Review quote and destination</button>
+        </section>
         <section id="selection-suggestion" class="suggestion" aria-label="Pending selection" hidden>
           <strong id="selection-label"></strong>
           <blockquote id="selection-quote"></blockquote>
           <p id="selection-details" class="muted"></p>
-          <div class="form-actions"><button id="confirm-selection" class="primary" type="button">Use this selection</button><button id="dismiss-selection" type="button">Dismiss</button></div>
+          <div class="form-actions"><button id="confirm-selection" class="primary" type="button">Confirm context</button><button id="dismiss-selection" type="button">Dismiss</button></div>
         </section>
         <section class="panel-section">
           <h2>Participant attribution</h2>
@@ -162,9 +172,9 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         </section>
         <section id="draft-list-section" class="panel-section" hidden><h2>Saved in this page</h2><div id="draft-list" class="draft-list"></div></section>
         <section id="thread-section" class="panel-section"><h2>Comments on this revision</h2><div id="thread-list" class="thread-list"></div><button id="more-threads" type="button" hidden>Load more threads</button></section>
-        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title">Thread</h2><div id="comment-list" class="comments-list"></div><button id="more-comments" type="button" hidden>Load more replies</button><button id="reply-thread" type="button">Reply</button></section>
+        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title">Thread</h2><p id="thread-provenance" class="muted"></p><blockquote id="thread-context" class="suggestion" hidden></blockquote><div id="comment-list" class="comments-list"></div><button id="more-comments" type="button" hidden>Load more replies</button><button id="reply-thread" type="button">Reply</button></section>
         <details id="stored-source" class="panel-section" {{if or .Legacy (eq .Format "text/markdown")}}hidden{{end}}>
-          <summary>Review trusted stored text (A)</summary>
+          <summary>Choose saved text</summary>
           <p class="muted">Service-generated text from the independently chosen file and this pinned revision. It describes stored source, not the live page.</p>
       <div class="source-controls form-grid"><label for="source-file">HTML file<select id="source-file"><option value="">Loading available files…</option></select></label><div class="form-actions"><button id="load-source" type="button">Load stored text</button><button id="load-more-files" type="button" hidden>Load more files</button></div></div>
           <p id="projection-meta"></p>

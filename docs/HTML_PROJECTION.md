@@ -2,7 +2,7 @@
 
 AID-26.15 provides an internal Go adapter for AID-26.9’s stored-text selection and AID-26.10’s source recovery. It accepts a committed project, artifact, artifact ID and revision ID, which downstream callers derive from the originating context. An empty path selects standalone HTML. ZIP paths are explicit, case-sensitive, normalized relative paths from the retained manifest. ZIP discovery includes `.html` and `.htm` case-insensitively. The stored ZIP and extracted file have separate digests.
 
-The projection describes a chosen stored file. A native selection from an artifact frame remains a user-confirmed `live_hint`. Path hints, DOM observations, static dependency references and even a unique source candidate carry no active-page verification. Outside the supported subset, offer a different explicitly chosen stored file or an original-source excerpt, then revision-only feedback. Use the existing AID-26.1 sandbox and publisher policy for the live preview.
+The projection describes an independently chosen stored file. The trusted Comments shell also accepts a deliberately typed or pasted quote as a quote-only, unverified `live_hint`; native HTML/ZIP selection capture is deferred. Path hints, DOM observations, static dependency references and even a unique source candidate carry no active-page verification. Outside the supported subset, offer a different explicitly chosen stored file, an unverified quote or revision-only feedback. Use the existing AID-26.1 sandbox and publisher policy for the live preview.
 
 ## Go interface
 
