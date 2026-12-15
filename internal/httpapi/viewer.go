@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"bytes"
+	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"html/template"
 	"net/http"
 	"strconv"
@@ -12,16 +14,18 @@ import (
 var reviewShellJavaScript []byte
 
 type artifactViewerData struct {
-	Project      string
-	Artifact     string
-	ArtifactID   string
-	RevisionID   string
-	SourceSHA256 string
-	Format       string
-	ContentURL   string
-	RevisionURL  string
-	ZIP          bool
-	Legacy       bool
+	Project        string
+	Artifact       string
+	ArtifactID     string
+	RevisionID     string
+	SourceSHA256   string
+	Format         string
+	ContentURL     string
+	FrameURL       string
+	SelectionToken string
+	RevisionURL    string
+	ZIP            bool
+	Legacy         bool
 }
 
 var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse(`<!doctype html>
@@ -109,7 +113,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
   </style>
 </head>
 <body>
-  <main id="review-shell" data-project="{{.Project}}" data-artifact="{{.Artifact}}" data-artifact-id="{{.ArtifactID}}" data-revision-id="{{.RevisionID}}" data-source-sha256="{{.SourceSHA256}}" data-format="{{.Format}}" data-content-url="{{.ContentURL}}" data-revision-url="{{.RevisionURL}}">
+  <main id="review-shell" data-project="{{.Project}}" data-artifact="{{.Artifact}}" data-artifact-id="{{.ArtifactID}}" data-revision-id="{{.RevisionID}}" data-source-sha256="{{.SourceSHA256}}" data-format="{{.Format}}" data-content-url="{{.ContentURL}}" data-revision-url="{{.RevisionURL}}" data-selection-token="{{.SelectionToken}}">
     <header class="toolbar">
       <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">A</span>AI Drop</a>
       <nav class="breadcrumbs" aria-label="Breadcrumb">
@@ -130,7 +134,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     {{if and (ne .Format "text/markdown") (not .Legacy)}}<p class="revision-notice">{{if .ZIP}}Relative site URLs stay in this revision. {{end}}root-relative or absolute URLs can leave this revision. HTML base URLs are disabled.</p>{{end}}
     <div class="workspace">
       <section class="preview" aria-label="Published content">
-        <iframe id="artifact-frame" name="artifact-frame" src="{{.ContentURL}}" data-content-url="{{.ContentURL}}" title="{{.Artifact}} published content" sandbox="{{if .Legacy}}allow-scripts allow-top-navigation-by-user-activation{{else}}allow-scripts{{end}}" referrerpolicy="no-referrer"></iframe>
+        <iframe id="artifact-frame" name="artifact-frame" src="{{.FrameURL}}" data-content-url="{{.ContentURL}}" title="{{.Artifact}} published content" sandbox="{{if .Legacy}}allow-scripts allow-top-navigation-by-user-activation{{else}}allow-scripts{{end}}" referrerpolicy="no-referrer"></iframe>
       </section>
       <aside id="comments-panel" aria-label="Comments and review source" hidden>
         <header class="panel-heading"><h1>Review comments</h1><button id="close-panel" type="button">Close</button></header>
@@ -190,6 +194,15 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
 `))
 
 func renderArtifactViewer(viewer artifactViewerData) ([]byte, error) {
+	viewer.FrameURL = viewer.ContentURL
+	if viewer.Format == "text/markdown" {
+		var token [16]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return nil, err
+		}
+		viewer.SelectionToken = hex.EncodeToString(token[:])
+		viewer.FrameURL += "#aidrop-review-selection-" + viewer.SelectionToken
+	}
 	var page bytes.Buffer
 	if err := artifactViewerTemplate.Execute(&page, viewer); err != nil {
 		return nil, err

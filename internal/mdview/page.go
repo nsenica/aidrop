@@ -381,11 +381,13 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
       const openSource = document.getElementById("markdown-open-source-selection");
       const source = document.getElementById("markdown-source");
       const article = document.querySelector(".prose");
+      const selectionToken = /^#aidrop-review-selection-([a-f0-9]{32})$/.exec(location.hash)?.[1];
       let pendingSourceRange;
       let gesture = "";
       const post = message => {
-        if (window.parent !== window) window.parent.postMessage(message, "*");
+        if (selectionToken && window.parent !== window) window.parent.postMessage({...message, selectionToken}, "*");
       };
+      window.addEventListener("load", () => window.setTimeout(() => post({type:"aidrop-review-selection-ready"}), 0));
       const send = (anchor, terminal = false) => {
         post({type:"aidrop-review-selection", anchor, terminal});
       };

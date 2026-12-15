@@ -56,7 +56,14 @@
     commentRequest: null,
     projectionGesture: null,
     quoteInputs: new Map(),
+    markdownSelectionToken: shell.dataset.format === "text/markdown" ? shell.dataset.selectionToken : "",
+    markdownSelectionReady: false,
   };
+
+  frame.addEventListener("load", () => {
+    if (state.markdownSelectionReady) setPendingSelection({status: "idle"});
+    state.markdownSelectionReady = false;
+  });
 
   history.replaceState({reviewShell: true, context: {...state.context}}, "", location.href);
 
@@ -565,21 +572,28 @@
 
   window.addEventListener("message", event => {
     if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
-    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-begin") {
+    const markdownMessage = state.context.format === "text/markdown" &&
+      state.markdownSelectionToken && event.data.selectionToken === state.markdownSelectionToken;
+    if (markdownMessage && event.data.type === "aidrop-review-selection-ready") {
+      state.markdownSelectionReady = true;
+      return;
+    }
+    const activeMarkdown = markdownMessage && state.markdownSelectionReady;
+    if (activeMarkdown && event.data.type === "aidrop-review-selection-begin") {
       if (!hasTrustedStoredSelection()) showSelectionUnavailable("Selection in progress. Complete it to review the new context, or comment on the revision.", "selecting");
       return;
     }
-    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-unavailable" &&
+    if (activeMarkdown && event.data.type === "aidrop-review-selection-unavailable" &&
         typeof event.data.reason === "string" && /^[a-z_]{1,40}$/.test(event.data.reason) && event.data.reason !== "selection_too_large") {
       if (!hasTrustedStoredSelection()) showSelectionUnavailable(`The Markdown selection is unavailable (${event.data.reason}). Choose original source or comment on the revision.`);
       return;
     }
-    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
+    if (activeMarkdown && event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
       if (hasTrustedStoredSelection()) return;
       showSelectionUnavailable("This Markdown selection exceeds the supported 1,500-byte limit. Select a shorter range, open the original source for a rendered selection, or comment on this revision.");
       return;
     }
-    if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection") {
+    if (activeMarkdown && event.data.type === "aidrop-review-selection") {
       const anchor = messageAnchor(event.data.anchor);
       if (hasTrustedStoredSelection()) return;
       if (!anchor) {
@@ -639,6 +653,8 @@
   }
 
   function applyContext(next) {
+    state.markdownSelectionToken = "";
+    state.markdownSelectionReady = false;
     state.context = next;
     setPendingSelection({status: "idle"});
     showQuoteForContext();
@@ -656,7 +672,13 @@
     shell.dataset.revisionUrl = next.revisionURL;
     frame.title = `${next.artifact} published content`;
     frame.dataset.contentUrl = next.contentURL;
-    frame.contentWindow.location.replace(new URL(next.contentURL, location.href).href);
+    const contentURL = new URL(next.contentURL, location.href);
+    if (next.format === "text/markdown") {
+      state.markdownSelectionToken = operationId();
+      contentURL.hash = `aidrop-review-selection-${state.markdownSelectionToken}`;
+    }
+    shell.dataset.selectionToken = state.markdownSelectionToken;
+    frame.contentWindow.location.replace(contentURL.href);
     document.title = `${next.artifact} · ${next.project} · AI Drop`;
     const projectLink = document.getElementById("project-link");
     if (projectLink) {

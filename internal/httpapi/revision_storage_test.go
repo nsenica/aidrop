@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -105,8 +106,9 @@ func TestSharedReviewShellPinsMarkdownAndServesStoredText(t *testing.T) {
 	markdownPath := "/api/v1/projects/demo/artifacts/notes"
 	markdownFirst := publish(markdownPath, string(storage.FormatMarkdown), []byte("# Revision one\n\nCafé is ready.\n"), http.MethodPost)
 	markdownShell := performRequest(handler, http.MethodGet, markdownFirst.PublicURL, "", "", nil)
+	selectionFrame := regexp.MustCompile(`src="` + regexp.QuoteMeta(revisionURL(markdownFirst)) + `/content/#aidrop-review-selection-([a-f0-9]{32})"`).FindStringSubmatch(markdownShell.Body.String())
 	if markdownShell.Code != http.StatusOK || !strings.Contains(markdownShell.Body.String(), `data-revision-id="`+markdownFirst.RevisionID+`"`) ||
-		!strings.Contains(markdownShell.Body.String(), `src="`+revisionURL(markdownFirst)+`/content/"`) ||
+		len(selectionFrame) != 2 || !strings.Contains(markdownShell.Body.String(), `data-selection-token="`+selectionFrame[1]+`"`) ||
 		!strings.Contains(markdownShell.Body.String(), `sandbox="allow-scripts"`) ||
 		!strings.Contains(markdownShell.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Fatalf("Markdown review shell = %d, %v, %s", markdownShell.Code, markdownShell.Header(), markdownShell.Body)

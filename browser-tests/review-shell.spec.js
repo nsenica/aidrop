@@ -256,6 +256,65 @@ test('unsupported native Markdown replacement retires rendered context and offer
   expect(item.thread.context.anchor.markdown_source.quote).toBe('Earlier Markdown quote.');
 });
 
+test('departing HTML and replayed selection traffic cannot become Markdown context across delayed navigation and history', async ({ page, request }) => {
+  const html = 'selection-departure-html';
+  const markdown = 'selection-departure-markdown';
+  await publish(request, html, 'POST', {
+    'index.html': `<!doctype html><html><body><h1>Outgoing HTML</h1><a href="${latest(markdown)}">Open Markdown</a></body></html>`,
+  });
+  const identity = await publishMarkdown(request, markdown, 'Current Markdown passage.\n');
+  const held = deferred();
+  const entered = deferred();
+  await page.route(`**${revision(markdown, identity.revision_id)}/content/**`, async route => {
+    entered.resolve();
+    await held.promise;
+    await route.continue();
+  });
+  await page.goto(latest(html));
+  await page.getByRole('button', { name: 'Comments' }).click();
+  await page.getByRole('button', { name: 'Comment on this revision' }).click();
+  await page.locator('#comment-body').fill('Existing HTML draft.');
+  const htmlFrame = page.frameLocator('#artifact-frame');
+  await expect(htmlFrame.getByRole('heading', { name: 'Outgoing HTML' })).toBeVisible();
+  await htmlFrame.getByRole('link', { name: 'Open Markdown' }).click();
+  await expect(page.locator('#navigation-suggestion')).toBeVisible();
+  await page.getByRole('button', { name: 'Open linked artifact' }).click();
+  await entered.promise;
+  await expect(page.locator('#review-shell')).toHaveAttribute('data-format', 'text/markdown');
+  await expect(htmlFrame.getByRole('heading', { name: 'Outgoing HTML' })).toBeVisible();
+  await htmlFrame.locator('body').evaluate(() => {
+    parent.postMessage({type: 'aidrop-review-selection-begin'}, '*');
+    parent.postMessage({type: 'aidrop-review-selection-unavailable', reason: 'multi_block'}, '*');
+    parent.postMessage({type: 'aidrop-review-selection', anchor: {type: 'markdown_source', markdown_source: {
+      version: 'markdown-source-v1', start_byte: 0, end_byte: 7, quote: 'Current',
+    }}}, '*');
+  });
+  await page.waitForTimeout(100);
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await expect(page.locator('#comment-body')).toHaveValue('Existing HTML draft.');
+  held.resolve();
+  const frame = page.frameLocator('#artifact-frame');
+  await expect(frame.getByRole('article', { name: 'Rendered Markdown' })).toContainText('Current Markdown passage.');
+  await dragMarkdown(page, frame, 'Current Markdown passage.', 'Current Markdown passage.');
+  await expect(page.locator('#selection-quote')).toHaveText('Current Markdown passage.');
+  const firstToken = await frame.locator('body').evaluate(() => location.hash);
+  await page.goBack();
+  await expect(page.locator('#review-shell')).toHaveAttribute('data-format', 'application/zip');
+  await expect(frame.getByRole('heading', { name: 'Outgoing HTML' })).toBeVisible();
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await page.goForward();
+  await expect(page.locator('#review-shell')).toHaveAttribute('data-format', 'text/markdown');
+  await expect(frame.getByRole('article', { name: 'Rendered Markdown' })).toContainText('Current Markdown passage.');
+  const secondToken = await frame.locator('body').evaluate(() => location.hash);
+  expect(secondToken).not.toBe(firstToken);
+  await frame.locator('body').evaluate((_, token) => parent.postMessage({type: 'aidrop-review-selection-unavailable', reason: 'multi_block', selectionToken: token}, '*'), firstToken.replace('#aidrop-review-selection-', ''));
+  await page.waitForTimeout(100);
+  await expect(page.locator('#selection-suggestion')).toBeHidden();
+  await dragMarkdown(page, frame, 'Current Markdown passage.', 'Current Markdown passage.');
+  await expect(page.locator('#selection-quote')).toHaveText('Current Markdown passage.');
+  await expect(page.locator('#comment-body')).toHaveValue('Existing HTML draft.');
+});
+
 test('stored candidates expire on file changes and unsupported replacement ranges; collapse restores preview width and draft', async ({ page, request }) => {
   const r1 = await publish(request, 'selection-lifecycle', 'POST', reviewSite('R1'));
   await page.setViewportSize({ width: 1024, height: 768 });
