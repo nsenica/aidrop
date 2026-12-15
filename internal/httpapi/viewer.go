@@ -122,7 +122,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         <span id="artifact-label" aria-current="page">{{.Artifact}}</span>
       </nav>
       <div class="toolbar-actions">
-        {{if .RevisionURL}}<a id="revision-link" class="revision-link" href="{{.RevisionURL}}">This revision</a>{{end}}
+        {{if .RevisionURL}}<a id="revision-link" class="revision-link" href="{{.RevisionURL}}" target="_blank" rel="noopener">This revision (new tab)</a>{{end}}
         <button id="comments-toggle" type="button" aria-controls="comments-panel" aria-expanded="false" {{if .Legacy}}disabled title="Comments require retained revisions"{{end}}>Comments</button>
       </div>
     </header>

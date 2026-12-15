@@ -228,15 +228,23 @@ test.describe('narrow exact-revision sharing', () => {
       await page.keyboard.press('Tab');
       await expect(keyboardLink).toBeFocused();
       await expect(keyboardLink).toHaveCSS('outline-style', 'solid');
-      await page.keyboard.press('Enter');
-      await touchPage.getByRole('link', { name: 'This revision' }).tap();
+      const [keyboardPreview] = await Promise.all([
+        page.waitForEvent('popup'),
+        page.keyboard.press('Enter'),
+      ]);
+      const [touchPreview] = await Promise.all([
+        touchPage.waitForEvent('popup'),
+        touchPage.getByRole('link', { name: 'This revision' }).tap(),
+      ]);
 
-      for (const viewer of [page, touchPage]) {
+      for (const viewer of [keyboardPreview, touchPreview]) {
         await expect(viewer).toHaveURL(exactPath);
         await expect(viewer.locator('#review-shell')).toHaveAttribute('data-revision-id', initial.revision_id);
         await expect(viewer.locator('#artifact-frame')).toHaveAttribute('sandbox', 'allow-scripts');
         await expect(viewer.frameLocator('#artifact-frame').getByRole('heading', { name: 'Root R1' })).toBeVisible();
       }
+      await expect(page).toHaveURL(latestPath);
+      await expect(touchPage).toHaveURL(latestPath);
 
       const refreshed = await touchPage.goto(latestPath);
       expect(refreshed.headers()['x-ai-drop-revision-id']).toBe(updated.revision_id);

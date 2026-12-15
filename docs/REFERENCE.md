@@ -107,8 +107,10 @@ For `result.url === "/p/demo/homepage/"`, this produces
 opened at that URL selects one retained revision for its preview frame.
 Markdown, HTML and ZIP revisions use the shared review shell when retained
 revision metadata is available. Publishing again does not switch an open
-shell. Use **This revision** in the shell, or construct a revision-qualified
-URL from the publication's `revision_id`.
+shell. **This revision (new tab)** opens the selected revision's shareable
+URL in a separate tab and keeps unsent quotes and drafts in the original
+viewer. You can also construct the revision-qualified URL from the
+publication's `revision_id`.
 Unqualified direct file and embedded URLs remain latest aliases for existing
 clients. The embedded alias accepts standalone HTML at its root and ZIP at
 its root or an extracted path. It returns `404 route not found` for Markdown

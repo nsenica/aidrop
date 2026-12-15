@@ -365,6 +365,109 @@ async function draftPresentation(page) {
   };
 }
 
+test.describe('draft-safe exact-revision sharing', () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+  for (const entry of ['latest', 'exact']) {
+    for (const activation of ['keyboard', 'tap']) {
+      test(`${activation} from the ${entry} viewer preserves unsent feedback`, async ({ page, context, request }) => {
+        const artifact = `draft-share-${entry}-${activation}`;
+        const publishHTML = (method, version) => request.fetch(management(artifact), {
+          method,
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'text/html' },
+          data: `<!doctype html><h1>Sharing ${version}</h1>`,
+        });
+        const first = await publishHTML('POST', 'R1');
+        expect(first.status()).toBe(201);
+        const initial = await first.json();
+        const exactPath = revision(artifact, initial.revision_id) + '/preview/';
+        const entryPath = entry === 'latest' ? latest(artifact) : exactPath;
+        await page.goto(entryPath);
+
+        const button = name => page.getByRole('button', { name, exact: true });
+        const quote = page.getByRole('textbox', { name: 'Unverified quote' });
+        const originalQuote = 'Confirmed café quote 😀.';
+        const editedQuote = 'Edited café quote 😀, awaiting confirmation.';
+        const body = 'Keep the entire unsent comment.\nSecond line.';
+        await button('Comments').click();
+        await page.getByLabel('Name for the next draft').fill('Original reviewer');
+        await page.getByLabel('Kind for the next draft').selectOption('human');
+        const authorId = await page.getByLabel('Local participant ID').inputValue();
+        await quote.fill(originalQuote);
+        await button('Review quote and destination').click();
+        await button('Confirm context').click();
+        await page.getByRole('textbox', { name: 'Comment', exact: true }).fill(body);
+        await page.getByLabel('Name for the next draft').fill('Next reviewer');
+        await page.getByLabel('Kind for the next draft').selectOption('agent');
+        await quote.fill(editedQuote);
+        await button('Review quote and destination').click();
+        await expect(button('Send')).toBeDisabled();
+        const draft = await draftPresentation(page);
+        const draftButton = page.locator('.draft-button');
+        const draftId = await draftButton.getAttribute('data-draft-id');
+        const pendingDetails = await page.locator('#selection-details').textContent();
+        expect(pendingDetails).toContain(`${project}/${artifact} · ${initial.revision_id}`);
+
+        const second = await publishHTML('PUT', 'R2');
+        expect(second.status()).toBe(200);
+        const updated = await second.json();
+        expect(updated.revision_id).not.toBe(initial.revision_id);
+
+        const writes = [];
+        context.on('request', outgoing => {
+          if (outgoing.method() === 'POST' && outgoing.url().includes('/review/')) {
+            writes.push(outgoing.postDataJSON());
+          }
+        });
+        const sourceNavigations = [];
+        page.on('framenavigated', frame => {
+          if (frame === page.mainFrame()) sourceNavigations.push(frame.url());
+        });
+        const link = page.getByRole('link', { name: 'This revision (new tab)', exact: true });
+        await expect(link).toBeInViewport({ ratio: 1 });
+        await expect(link).toHaveAttribute('href', exactPath);
+        const [opened] = await Promise.all([
+          page.waitForEvent('popup'),
+          activation === 'keyboard' ? link.press('Enter') : link.tap(),
+        ]);
+        await expect(opened).toHaveURL(exactPath);
+        await expect(opened.locator('#review-shell')).toHaveAttribute('data-revision-id', initial.revision_id);
+        await expect(opened.frameLocator('#artifact-frame').getByRole('heading', { name: 'Sharing R1' })).toBeVisible();
+        expect(await opened.evaluate(() => window.opener === null)).toBe(true);
+        await opened.close();
+
+        await expect(page).toHaveURL(entryPath);
+        expect(sourceNavigations).toEqual([]);
+        await expect(quote).toHaveValue(editedQuote);
+        await expect(page.locator('#selection-quote')).toHaveText(editedQuote);
+        await expect(page.locator('#selection-details')).toHaveText(pendingDetails);
+        await expect(button('Confirm context')).toBeVisible();
+        await expect(button('Send')).toBeDisabled();
+        await expect(draftButton).toHaveAttribute('data-draft-id', draftId);
+        expect(await draftPresentation(page)).toEqual(draft);
+        expect(writes).toEqual([]);
+        expect((await feedbackSnapshot(request, artifact, initial.revision_id)).threads).toEqual([]);
+
+        await button('Confirm context').click();
+        await button('Send').click();
+        await expect(page.locator('#feedback-status')).toContainText('Comment sent to');
+        expect(writes).toHaveLength(1);
+        expect(writes[0]).toMatchObject({
+          artifact_id: initial.artifact_id, revision_id: initial.revision_id, body,
+          author_id: authorId, author_name: 'Original reviewer', author_kind: 'human',
+          anchor: { type: 'live_hint', live_hint: { quote: editedQuote } },
+        });
+        expect(writes[0].operation_id).toMatch(/^[a-f0-9]{32}$/);
+        expect(writes[0].operation_id).not.toBe(draftId); // Reconfirming an edited quote creates a new send intent.
+        const saved = await feedbackSnapshot(request, artifact, initial.revision_id);
+        expect(saved.threads).toHaveLength(1);
+        expect(saved.threads[0].comments.map(comment => comment.body)).toEqual([body]);
+        expect((await feedbackSnapshot(request, artifact, updated.revision_id)).threads).toEqual([]);
+      });
+    }
+  }
+});
+
 async function postFeedback(request, artifact, revision, artifactId, sequence, body, threadId = '') {
   const base = `/api/v1/review/projects/${project}/artifacts/${artifact}`;
   const payload = {
