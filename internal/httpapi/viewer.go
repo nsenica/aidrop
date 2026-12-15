@@ -104,7 +104,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
       .breadcrumbs { order: 3; width: 100%; justify-content: flex-start; }
       .breadcrumbs [aria-current="page"] { max-width: 45vw; }
       .toolbar-actions { margin-left: auto; }
-      .revision-link { display: none; }
+      .revision-link { display: inline-flex; min-height: 36px; align-items: center; }
       .workspace { gap: 7px; padding: 7px; grid-template-rows: minmax(14rem, 1fr) auto; }
       .preview { min-height: 18rem; }
       #comments-panel { max-height: 55vh; padding: 11px; }

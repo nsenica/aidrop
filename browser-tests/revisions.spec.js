@@ -187,6 +187,66 @@ test('a live ZIP viewer and its relative module graph remain on R1 after R2 publ
   }
 });
 
+test.describe('narrow exact-revision sharing', () => {
+  test.use({ isMobile: true, hasTouch: true });
+
+  const fixtures = [
+    { slug: 'share-html', type: 'text/html', width: 390, body: version => `<!doctype html><h1>Root ${version}</h1>` },
+    { slug: 'share-zip', type: 'application/zip', width: 320, body: version => site(version).archive },
+    { slug: 'share-markdown', type: 'text/markdown', width: 390, body: version => `# Root ${version}\n` },
+  ];
+
+  for (const { slug, type, width, body } of fixtures) {
+    test(`${type} keeps the exact link keyboard- and touch-operable after a new publication`, async ({ page, context, request }) => {
+      const path = `/api/v1/projects/${project}/artifacts/${slug}`;
+      const latestPath = `/p/${project}/${slug}/`;
+      const first = await publish(request, 'POST', body('R1'), undefined, path, type);
+      expect(first.status()).toBe(201);
+      const initial = await first.json();
+      const exactPath = revisionPath(initial.revision_id, slug) + '/preview/';
+      const touchPage = await context.newPage();
+
+      for (const viewer of [page, touchPage]) {
+        await viewer.setViewportSize({ width, height: 844 });
+        const response = await viewer.goto(latestPath);
+        expect(response.headers()['x-ai-drop-revision-id']).toBe(initial.revision_id);
+        const link = viewer.getByRole('link', { name: 'This revision' });
+        await expect(link).toBeInViewport({ ratio: 1 });
+        await expect(link).toHaveAttribute('href', exactPath);
+      }
+
+      const second = await publish(request, 'PUT', body('R2'), first.headers().etag, path, type);
+      expect(second.status()).toBe(200);
+      const updated = await second.json();
+      expect(updated.revision_id).not.toBe(initial.revision_id);
+
+      const keyboardLink = page.getByRole('link', { name: 'This revision' });
+      for (const name of ['AI Drop', 'Home', project]) {
+        await page.keyboard.press('Tab');
+        await expect(page.getByRole('link', { name, exact: true })).toBeFocused();
+      }
+      await page.keyboard.press('Tab');
+      await expect(keyboardLink).toBeFocused();
+      await expect(keyboardLink).toHaveCSS('outline-style', 'solid');
+      await page.keyboard.press('Enter');
+      await touchPage.getByRole('link', { name: 'This revision' }).tap();
+
+      for (const viewer of [page, touchPage]) {
+        await expect(viewer).toHaveURL(exactPath);
+        await expect(viewer.locator('#review-shell')).toHaveAttribute('data-revision-id', initial.revision_id);
+        await expect(viewer.locator('#artifact-frame')).toHaveAttribute('sandbox', 'allow-scripts');
+        await expect(viewer.frameLocator('#artifact-frame').getByRole('heading', { name: 'Root R1' })).toBeVisible();
+      }
+
+      const refreshed = await touchPage.goto(latestPath);
+      expect(refreshed.headers()['x-ai-drop-revision-id']).toBe(updated.revision_id);
+      await expect(touchPage.frameLocator('#artifact-frame').getByRole('heading', { name: 'Root R2' })).toBeVisible();
+      await expect(touchPage.getByRole('link', { name: 'This revision' }))
+        .toHaveAttribute('href', revisionPath(updated.revision_id, slug) + '/preview/');
+    });
+  }
+});
+
 test('a revision-qualified Markdown preview identifies the exact, separately available source', async ({ request }) => {
   const raw = Buffer.from('# First revision\r\n\r\nCafé\r\n');
   const path = management.replace(/site$/, 'notes');
