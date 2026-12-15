@@ -68,7 +68,7 @@ test('deliberate quote preserves origin, requires reconfirmation and persists un
   await page.getByRole('button',{name:'Confirm context'}).click();
   await expect(page.getByRole('textbox',{name:'Comment',exact:true})).toHaveValue('Observed after two travellers.');
   await page.getByRole('button',{name:'Send',exact:true}).click();
-  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+  await expect(page.locator('#feedback-status')).toContainText('Comment sent to');
   const result = await request.get('/api/v1/review/projects/native-review/artifacts/manual-origin/threads?revision_id=' + site.revision_id);
   expect(result.status()).toBe(200);
   const threads = (await result.json()).threads;
@@ -179,7 +179,7 @@ test('uncertain retry keeps the original quote while newer quote and body wait f
   await page.getByRole('button',{name:'Review quote and destination'}).click();
   await page.getByRole('button',{name:'Confirm context'}).click();
   await page.getByRole('button',{name:'Send',exact:true}).click();
-  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+  await expect(page.locator('#feedback-status')).toContainText('Comment sent to');
   expect(attempts[0].anchor.live_hint.quote).toBe('First quote.');
   expect(attempts[2].anchor.live_hint.quote).toBe('New quote.');
   expect(attempts[2].body).toBe('New body.');

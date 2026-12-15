@@ -47,7 +47,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     button:hover { background: #f1f5ff; border-color: #9eb2e8; }
     button.primary { border-color: #315ac1; background: #315ac1; color: #fff; }
     button.primary:hover { background: #2349a8; }
-    button:disabled { cursor: wait; opacity: .65; }
+    button:disabled, button[aria-disabled="true"] { cursor: wait; opacity: .65; }
     .toolbar { z-index: 1; display: flex; min-height: 66px; align-items: center; justify-content: space-between; gap: 12px 20px; padding: 10px 20px; border-bottom: 1px solid #dfe5ef; background: #fff; box-shadow: 0 3px 14px #263c630c; }
     .brand { display: inline-flex; flex: none; align-items: center; gap: 9px; color: #1b2940; font-size: .95rem; font-weight: 760; letter-spacing: -.025em; text-decoration: none; }
     .brand-mark { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 10px; background: linear-gradient(145deg, #3769e8, #2349b4); box-shadow: 0 4px 11px #345bc533; color: #fff; font-size: .84rem; font-weight: 800; }
@@ -138,7 +138,10 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
       </section>
       <aside id="comments-panel" aria-label="Comments and review source" hidden>
         <header class="panel-heading"><h1>Review comments</h1><button id="close-panel" type="button">Close</button></header>
-        <p id="panel-status" class="status" role="status" aria-live="polite"></p>
+        <div>
+          <p id="panel-status" class="status" role="status" aria-live="polite"></p>
+          <p id="feedback-status" class="status" role="status"></p>
+        </div>
         <section class="panel-section" aria-labelledby="revision-summary-title">
           <h2 id="revision-summary-title">This published revision</h2>
           <p id="revision-summary" class="muted">Comments and drafts stay on the selected revision.</p>
@@ -146,7 +149,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         </section>
         <section id="quote-entry" class="panel-section" aria-labelledby="quote-title" {{if or .Legacy (eq .Format "text/markdown")}}hidden{{end}}>
           <h2 id="quote-title">Paste or type a quote</h2>
-          <p class="muted">For wording you saw in an interactive page, paste or type it here. This is an unverified quote on the selected revision, not proof of the displayed page. Describe the screen or steps in your comment. Feedback is public.</p>
+          <p class="muted">For wording you saw in an interactive page, paste or type it here. This is an unverified quote on the selected revision, not proof of the displayed page. Describe the screen or steps in your comment.</p>
           <label for="quote-input">Unverified quote<textarea id="quote-input" aria-describedby="quote-error" spellcheck="false"></textarea></label>
           <p id="quote-error" class="status" role="status" aria-live="polite"></p>
           <button id="review-quote" type="button">Review quote and destination</button>
@@ -170,7 +173,8 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         <section id="draft-section" class="panel-section" aria-labelledby="draft-title" hidden>
           <h2 id="draft-title">Comment draft</h2>
           <p id="draft-origin" class="muted"></p>
-          <label for="comment-body">Comment<textarea id="comment-body" aria-describedby="comment-body-error"></textarea></label>
+          <p id="public-feedback-notice" class="muted">Feedback is public.</p>
+          <label for="comment-body">Comment<textarea id="comment-body" aria-describedby="public-feedback-notice comment-body-error"></textarea></label>
           <p id="comment-body-error" class="muted" role="status"></p>
           <div class="form-actions"><button id="send-comment" class="primary" type="button">Send</button><button id="close-draft" type="button">Close draft</button></div>
           <p id="retry-status" class="status" role="status" aria-live="polite"></p>

@@ -9,6 +9,7 @@
   const workspace = panel.parentElement;
   const toggle = document.getElementById("comments-toggle");
   const status = document.getElementById("panel-status");
+  const feedbackStatus = document.getElementById("feedback-status");
   const suggestion = document.getElementById("selection-suggestion");
   const suggestionLabel = document.getElementById("selection-label");
   const suggestionQuote = document.getElementById("selection-quote");
@@ -19,6 +20,8 @@
   const commentList = document.getElementById("comment-list");
   const moreThreads = document.getElementById("more-threads");
   const moreComments = document.getElementById("more-comments");
+  const revisionComment = document.getElementById("revision-comment");
+  const replyButton = document.getElementById("reply-thread");
   const draftSection = document.getElementById("draft-section");
   const draftBody = document.getElementById("comment-body");
   const draftBodyError = document.getElementById("comment-body-error");
@@ -135,7 +138,7 @@
   authorKind.addEventListener("change", saveProfile);
 
   function setStatus(message) {
-    status.textContent = message;
+    if (status.textContent !== message) status.textContent = message;
   }
 
   function apiBase(context = state.context) {
@@ -211,7 +214,7 @@
   function showQuoteForContext() {
     quoteEntry.hidden = state.context.format === "text/markdown" || !state.context.revisionId;
     quoteInput.value = state.quoteInputs.get(quoteKey(state.context)) || "";
-    quoteError.textContent = "";
+    quoteError.textContent = quoteInput.value ? quoteProblem(quoteInput.value) : "";
   }
 
   quoteInput.addEventListener("input", () => {
@@ -234,17 +237,19 @@
     confirmSelection.focus();
   });
 
-  async function refreshFeedback(context = state.context) {
+  async function refreshFeedback(context = state.context, keepThreads = false) {
     if (panel.hidden) return;
     const generation = ++state.feedbackGeneration;
     state.threadRequest = null;
-    moreThreads.disabled = false;
+    moreThreads.setAttribute("aria-disabled", "true");
     const selected = {...context};
-    threadList.replaceChildren();
     state.threadCursor = null;
-    moreThreads.hidden = true;
-    document.getElementById("revision-summary").textContent = `Comments and drafts stay on ${formatRevision(selected)}.`;
-    setStatus("Loading comments…");
+    if (!keepThreads) {
+      threadList.replaceChildren();
+      moreThreads.hidden = true;
+      document.getElementById("revision-summary").textContent = `Comments and drafts stay on ${formatRevision(selected)}.`;
+      setStatus("Loading comments…");
+    }
     try {
       const summary = await readJSON(`${restBase(selected)}/summary?revision_id=${encodeURIComponent(selected.revisionId)}`);
       if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
@@ -252,9 +257,9 @@
       await loadThreadsPage(selected, generation);
     } catch (error) {
       if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      moreThreads.removeAttribute("aria-disabled");
       setStatus(`Comments could not be loaded: ${error.message}`);
     }
-    renderDrafts();
   }
 
   async function loadThreadsPage(selected, generation) {
@@ -262,12 +267,12 @@
     const cursor = state.threadCursor;
     const request = {generation, cursor};
     state.threadRequest = request;
-    moreThreads.disabled = true;
+    moreThreads.setAttribute("aria-disabled", "true");
     try {
       const url = `${restBase(selected)}/threads?revision_id=${encodeURIComponent(selected.revisionId)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
       const page = await readJSON(url);
       if (state.threadRequest !== request || generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
-      for (const item of page.threads || []) addThreadButton(item);
+      for (const item of page.threads || []) updateThreadButton(item);
       state.threadCursor = page.next_cursor || null;
       moreThreads.hidden = !state.threadCursor;
       setStatus(threadList.children.length ? "Comments are shown as plain text." : "No comments on this revision yet.");
@@ -282,30 +287,32 @@
     } finally {
       if (state.threadRequest === request) {
         state.threadRequest = null;
-        moreThreads.disabled = false;
+        moreThreads.removeAttribute("aria-disabled");
       }
     }
   }
 
   moreThreads.addEventListener("click", () => {
-    if (state.threadCursor && !moreThreads.disabled) loadThreadsPage({...state.context}, state.feedbackGeneration);
+    if (state.threadCursor) loadThreadsPage({...state.context}, state.feedbackGeneration);
   });
 
-  function addThreadButton(item) {
+  function updateThreadButton(item) {
     const thread = item.thread;
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "thread-button";
-    const label = document.createElement("span");
-    label.textContent = threadLabel(thread);
-    const meta = document.createElement("small");
-    meta.textContent = `${thread.state} · ${item.comment_count} comments`;
-    button.append(label, meta);
-    button.addEventListener("click", () => openThread(thread));
-    threadList.append(button);
+    let button = threadList.querySelector(`[data-thread-id="${CSS.escape(thread.thread_id)}"]`);
+    if (!button) {
+      button = document.createElement("button");
+      button.type = "button";
+      button.className = "thread-button";
+      button.dataset.threadId = thread.thread_id;
+      button.append(document.createElement("span"), document.createElement("small"));
+      threadList.append(button);
+    }
+    button.firstElementChild.textContent = threadLabel(thread);
+    button.lastElementChild.textContent = `${thread.state} · ${item.comment_count} comments`;
+    button.onclick = () => openThread(thread);
   }
 
-  async function openThread(thread) {
+  async function openThread(thread, keepSentReplies = false) {
     state.selectedThread = thread;
     const selected = {...state.context};
     const generation = ++state.commentGeneration;
@@ -319,7 +326,11 @@
     contextText.textContent = quote;
     document.getElementById("thread-provenance").textContent = `${threadLabel(thread)} · ${thread.revision_id || state.context.revisionId} · ${anchor?.type === "stored_projection" ? "Validated retained source; active page unverified" : anchor?.type === "live_hint" ? "Unverified quote; active page unverified" : "Pinned revision"}`;
     threadDetail.hidden = false;
-    commentList.replaceChildren();
+    if (keepSentReplies) {
+      for (const item of commentList.querySelectorAll(":scope > :not([data-just-sent])")) item.remove();
+    } else {
+      commentList.replaceChildren();
+    }
     state.commentCursor = null;
     moreComments.hidden = true;
     await loadCommentsPage(thread, selected, generation);
@@ -342,7 +353,7 @@
     } catch (error) {
       if (state.commentRequest !== request || generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
       if (cursor && error.code === "stale_cursor") {
-        openThread(thread);
+        openThread(thread, true);
         return;
       }
       const message = document.createElement("p");
@@ -363,9 +374,17 @@
     }
   });
 
-  function addComment(item) {
+  function addComment(item, justSent = false) {
+    const existing = commentList.querySelector(`[data-comment-id="${CSS.escape(item.comment_id)}"]`);
+    if (existing) {
+      if (!justSent) delete existing.dataset.justSent;
+      return;
+    }
     const card = document.createElement("article");
     card.className = "comment-card";
+    card.dataset.commentId = item.comment_id;
+    card.dataset.sequence = item.sequence;
+    if (justSent) card.dataset.justSent = "";
     const header = document.createElement("header");
     const name = document.createElement("span");
     name.textContent = `${item.author_name || "Anonymous"} · ${item.author_kind || "unknown"}`;
@@ -375,7 +394,8 @@
     body.textContent = item.body || "";
     header.append(name, channel);
     card.append(header, body);
-    commentList.append(card);
+    const next = Array.from(commentList.children).find(child => Number(child.dataset.sequence) > item.sequence);
+    commentList.insertBefore(card, next || null);
   }
 
   function captureAuthor() {
@@ -417,29 +437,31 @@
   }
 
   function renderDrafts() {
-    if (!state.drafts.length) {
-      draftListSection.hidden = true;
-      return;
-    }
-    draftListSection.hidden = false;
-    draftList.replaceChildren();
+    draftListSection.hidden = !state.drafts.length;
+    const previous = new Map(Array.from(draftList.children, button => [button.dataset.draftId, button]));
     for (const draft of state.drafts) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "draft-button";
-      const label = document.createElement("span");
-      label.textContent = `${draft.mode === "reply" ? "Reply" : "Comment"} · ${formatRevision(draft.context)}`;
-      const meta = document.createElement("small");
-      meta.textContent = draft.pendingIntent ? "Send can be retried with its saved operation ID" : "Draft is held in this page";
-      button.append(label, meta);
+      let button = previous.get(draft.id);
+      if (!button) {
+        button = document.createElement("button");
+        button.type = "button";
+        button.className = "draft-button";
+        button.dataset.draftId = draft.id;
+        const label = document.createElement("span");
+        label.textContent = `${draft.mode === "reply" ? "Reply" : "Comment"} · ${formatRevision(draft.context)}`;
+        button.append(label, document.createElement("small"));
+        button.addEventListener("click", () => {
+          state.activeDraftId = draft.id;
+          renderDrafts();
+          renderDraft();
+          draftBody.focus();
+        });
+        draftList.append(button);
+      }
+      button.lastElementChild.textContent = draft.pendingIntent ? "Send can be retried with its saved operation ID" : "Draft is held in this page";
       button.setAttribute("aria-current", draft.id === state.activeDraftId ? "true" : "false");
-      button.addEventListener("click", () => {
-        state.activeDraftId = draft.id;
-        renderDraft();
-        draftBody.focus();
-      });
-      draftList.append(button);
+      previous.delete(draft.id);
     }
+    for (const button of previous.values()) button.remove();
   }
 
   function showDraftBodyLimit(body) {
@@ -455,11 +477,13 @@
     const draft = state.drafts.find(item => item.id === state.activeDraftId);
     draftSection.hidden = !draft;
     if (!draft) return;
-    draftBody.value = draft.body;
+    if (draftBody.value !== draft.body) draftBody.value = draft.body;
     showDraftBodyLimit(draft.body);
     const quote = draft.anchor?.live_hint?.quote ?? draft.anchor?.stored_projection?.quote ?? draft.anchor?.markdown_source?.quote ?? draft.anchor?.markdown_rendered?.quote;
     draftOrigin.textContent = `${draft.mode === "reply" ? `Reply to ${draft.threadId.slice(0, 12)}` : threadLabel({context:{anchor:draft.anchor}})}${quote ? ` · “${quote}”` : ""} · ${formatRevision(draft.context)} · as ${draft.author.author_name || "Anonymous"} (${draft.author.author_kind || "unknown"})`;
-    sendButton.disabled = draft.inFlight || (draft.needsReconfirmation && !draft.pendingIntent);
+    sendButton.disabled = draft.needsReconfirmation && !draft.pendingIntent;
+    if (draft.inFlight) sendButton.setAttribute("aria-disabled", "true");
+    else sendButton.removeAttribute("aria-disabled");
     sendButton.textContent = draft.pendingIntent ? "Retry saved send" : "Send";
     if (draft.pendingIntent && draft.body !== draft.pendingIntent.body) {
       retryStatus.textContent = `${draft.notice || "The saved send may have reached the service."} The newer edit will remain after retry.`;
@@ -480,14 +504,14 @@
     }
   });
 
-  document.getElementById("revision-comment").addEventListener("click", () => startDraft({type: "revision_only"}));
+  revisionComment.addEventListener("click", () => startDraft({type: "revision_only"}));
   document.getElementById("close-draft").addEventListener("click", () => {
     state.activeDraftId = "";
     renderDraft();
     renderDrafts();
-    document.getElementById("revision-comment").focus();
+    revisionComment.focus();
   });
-  document.getElementById("reply-thread").addEventListener("click", () => {
+  replyButton.addEventListener("click", () => {
     if (state.selectedThread) startDraft({type: "revision_only"}, "reply", state.selectedThread);
   });
 
@@ -748,7 +772,7 @@
     state.commentRequest = null;
     state.threadRequest = null;
     moreComments.disabled = false;
-    moreThreads.disabled = false;
+    moreThreads.removeAttribute("aria-disabled");
     threadDetail.hidden = true;
     if (sourceDetails && !panel.hidden && next.format !== "text/markdown") loadProjectionFiles();
   }
@@ -1019,24 +1043,9 @@
     draft.inFlight = true;
     renderDraft();
     retryStatus.textContent = "Sending…";
+    let result;
     try {
-      await readJSON(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: requestBody});
-      draft.inFlight = false;
-      draft.pendingIntent = null;
-      if (draft.body === intent.body) {
-        const completedDraftWasActive = state.activeDraftId === draft.id;
-        state.drafts = state.drafts.filter(item => item.id !== draft.id);
-        if (completedDraftWasActive) {
-          state.activeDraftId = "";
-          retryStatus.textContent = "Comment sent.";
-        }
-      } else {
-        draft.operationId = operationId();
-        draft.notice = "The sent text was saved. Newer edits remain as a separate draft.";
-      }
-      renderDrafts();
-      renderDraft();
-      refreshFeedback();
+      result = await readJSON(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: requestBody});
     } catch (error) {
       draft.inFlight = false;
       if (error.status === 429 || error.code === "feedback_overloaded") {
@@ -1051,8 +1060,37 @@
         draft.notice = `Comment was rejected: ${error.message}`;
       }
       renderDrafts();
-      renderDraft();
+      if (state.activeDraftId === draft.id) renderDraft();
+      return;
     }
+
+    draft.inFlight = false;
+    draft.pendingIntent = null;
+    const active = state.activeDraftId === draft.id;
+    const completed = draft.body === intent.body && !draft.needsReconfirmation;
+    const focused = document.activeElement;
+    const returnFocus = completed && !panel.hidden &&
+      ((active && draftSection.contains(focused)) || focused?.dataset.draftId === draft.id);
+    const currentRevision = sameRevision(intent.context, state.context);
+    const isReply = intent.mode === "reply";
+    const threadStillOpen = isReply && currentRevision && !threadDetail.hidden &&
+      state.selectedThread?.thread_id === intent.threadId;
+    if (completed) {
+      state.drafts = state.drafts.filter(item => item.id !== draft.id);
+      if (active) state.activeDraftId = "";
+    } else {
+      draft.operationId = operationId();
+      draft.notice = "The sent text was saved. Newer edits remain as a separate draft.";
+    }
+    if (active) renderDraft();
+    renderDrafts();
+    if (threadStillOpen && result?.comment_id && !result.deleted && typeof result.body === "string") {
+      addComment(result, true);
+    }
+    if (returnFocus) (threadStillOpen ? replyButton : revisionComment).focus();
+    if (currentRevision) refreshFeedback(state.context, true);
+    const sent = isReply ? "Reply sent" : "Comment sent";
+    feedbackStatus.textContent = `${sent} to ${formatRevision(intent.context)}.`;
   }
 
   sendButton.addEventListener("click", sendActiveDraft);

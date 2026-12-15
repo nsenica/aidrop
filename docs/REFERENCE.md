@@ -154,7 +154,8 @@ basis and pinned destination before confirmation; **Send** is separate. A
 quote entered in Comments survives panel collapse and preview navigation and
 stays at its origin when the shell switches artifacts. Changing an unsent
 quote requires confirmation again. Blank or oversized quotes remain editable
-with an error; the browser reads no clipboard automatically. Native HTML/ZIP
+with an error. Returning to a retained invalid quote restores its reason. The
+browser reads no clipboard automatically. Native HTML/ZIP
 selection capture is deferred. Cross-artifact `/p/` links can be opened from the
 shell only after confirmation and resolve to the destination's latest
 supported preview. When pinned HTML, ZIP or Markdown content is opened
@@ -196,6 +197,11 @@ The preview uses the full desktop width while Comments is closed. Thread and
 reply lists offer later pages on the pinned revision; when feedback changes
 during paging, the shell reloads the affected list from its first page.
 An obsolete paging response cannot release a newer request or append to its list.
+The comment and reply composer identifies feedback as public. A successful send
+leaves confirmation in the Comments panel. When it closes the focused composer,
+focus returns to the revision comment control or to Reply in the matching open
+thread. That thread displays the saved reply immediately, including when it
+falls beyond the currently loaded page.
 Network failures, request timeouts, 5xx responses, and feedback-overloaded 429
 responses keep the original intent and operation ID available for retry; a
 definite rejection is shown and leaves the draft available for correction.

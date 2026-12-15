@@ -139,7 +139,7 @@ for (const inputMethod of ['typing', 'paste']) {
     await expect(body).toHaveValue(corrected);
     await expect(body).not.toHaveAttribute('aria-invalid', 'true');
     await send.click();
-    await expect(page.locator('#retry-status')).toHaveText('Comment sent.');
+    await expect(page.locator('#feedback-status')).toHaveText(`Comment sent to ${project}/${artifact} · ${published.revision_id}.`);
     expect(posted).toHaveLength(1);
     expect(posted[0]).toMatchObject({ revision_id: published.revision_id, body: corrected });
     const saved = await feedbackSnapshot(request, artifact, published.revision_id);
@@ -189,6 +189,171 @@ async function reachWithKeyboard(page, target, key = 'Tab') {
   }
   throw new Error(`Could not reach ${target} with ${key}`);
 }
+
+test('anonymous Markdown keyboard comment and reply show accessible success and return focus', async ({ page, request }) => {
+  const artifact = 'keyboard-send-completion';
+  const published = await publishMarkdown(request, artifact, '# Keyboard feedback');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(latest(artifact));
+  const button = name => page.getByRole('button', { name, exact: true });
+  const activate = async name => {
+    await reachWithKeyboard(page, button(name));
+    await page.keyboard.press('Enter');
+  };
+  const panel = page.getByRole('complementary', { name: 'Comments and review source' });
+  const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+  const saved = page.locator('#feedback-status');
+  const notice = page.locator('#draft-section').getByText('Feedback is public.', { exact: true });
+
+  await activate('Comments');
+  await activate('Comment on this revision');
+  await expect(page.locator('#draft-origin')).toContainText('Anonymous (unknown)');
+  await expect.soft(notice).toBeInViewport({ timeout: 1000 });
+  await page.keyboard.type('Keyboard comment.');
+  await activate('Send');
+  await expect(composer).toBeHidden();
+  await expect.soft(button('Comment on this revision')).toBeFocused({ timeout: 1000 });
+  await expect.soft(panel).toMatchAriaSnapshot('- status: /Comment sent to/', { timeout: 1000 });
+  await expect.soft(saved).toBeVisible({ timeout: 1000 });
+
+  const threadButton = page.getByRole('button', { name: 'Revision comment open · 1 comments' });
+  await reachWithKeyboard(page, threadButton);
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#comment-list')).toContainText('Keyboard comment.');
+  await activate('Reply');
+  await expect.soft(notice).toBeInViewport({ timeout: 1000 });
+  await page.keyboard.type('Keyboard reply.');
+  await activate('Send');
+  await expect(composer).toBeHidden();
+  await expect.soft(button('Reply')).toBeFocused({ timeout: 1000 });
+  await expect.soft(panel).toMatchAriaSnapshot('- status: /Reply sent to/', { timeout: 1000 });
+  await expect.soft(saved).toBeVisible({ timeout: 1000 });
+  await expect.soft(page.locator('#comment-list').getByText('Keyboard reply.', { exact: true })).toBeVisible({ timeout: 1000 });
+  const snapshot = await feedbackSnapshot(request, artifact, published.revision_id);
+  expect(snapshot.threads[0].comments.map(comment => comment.body)).toEqual(['Keyboard comment.', 'Keyboard reply.']);
+});
+
+for (const format of ['Markdown', 'ZIP']) {
+  test(`public feedback notice is visible and associated with the ${format} comment and reply composer`, async ({ page, request }) => {
+    const artifact = `public-feedback-notice-${format.toLowerCase()}`;
+    const published = format === 'Markdown'
+      ? await publishMarkdown(request, artifact, '# Feedback notice')
+      : await publish(request, artifact, 'POST', { 'index.html': '<p>Feedback notice</p>' });
+    await postFeedback(request, artifact, published.revision_id, published.artifact_id, 1, 'Existing public thread.');
+    await page.goto(latest(artifact));
+    await page.getByRole('button', { name: 'Comments', exact: true }).click();
+    const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+    const notice = page.locator('#draft-section').getByText('Feedback is public.', { exact: true });
+    await page.getByRole('button', { name: 'Comment on this revision' }).click();
+    await expect.soft(notice).toBeVisible({ timeout: 1000 });
+    await expect.soft(composer).toHaveAccessibleDescription(/Feedback is public\./, { timeout: 1000 });
+    await page.getByRole('button', { name: 'Close draft' }).click();
+    await page.locator('.thread-button').click();
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    await expect.soft(notice).toBeVisible({ timeout: 1000 });
+    await expect.soft(composer).toHaveAccessibleDescription(/Feedback is public\./, { timeout: 1000 });
+  });
+}
+
+test('a late reply leaves the newly opened thread, newer draft and keyboard focus intact', async ({ page, request }) => {
+  const artifact = 'late-reply-completion';
+  const published = await publishMarkdown(request, artifact, '# Reply ownership');
+  const original = await postFeedback(request, artifact, published.revision_id, published.artifact_id, 1, 'First thread.');
+  const newer = await postFeedback(request, artifact, published.revision_id, published.artifact_id, 2, 'Second thread.');
+  await page.goto(latest(artifact));
+  await page.getByRole('button', { name: 'Comments', exact: true }).click();
+  const threads = page.locator('.thread-button');
+  const secondThread = threads.nth(1);
+  const replies = page.locator('#comment-list');
+  const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+  const reply = page.getByRole('button', { name: 'Reply', exact: true });
+  const committed = deferred();
+  const release = deferred();
+  await page.route(`**/_aidrop/review/projects/${project}/artifacts/${artifact}/threads/${original.thread_id}/comments`, async route => {
+    const response = await route.fetch();
+    committed.resolve(response.status());
+    await release.promise;
+    await route.fulfill({ response });
+  });
+
+  await threads.first().click();
+  await reply.click();
+  await composer.fill('Saved to the first thread.');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  try {
+    expect(await committed.promise).toBe(201);
+    await secondThread.click();
+    await expect(replies).toContainText('Second thread.');
+    await reply.click();
+    await composer.fill('Unsent draft for the second thread.');
+    await reachWithKeyboard(page, secondThread);
+  } finally {
+    release.resolve();
+  }
+  await expect(page.locator('#feedback-status')).toHaveText(`Reply sent to ${project}/${artifact} · ${published.revision_id}.`);
+  // Wait for the discussion refresh too, which must keep the focused thread button.
+  await expect(threads.first()).toContainText('2 comments');
+  await expect(secondThread).toBeFocused();
+  await expect(replies.locator('.comment-card')).toHaveCount(1);
+  await expect(replies).toHaveText(/Second thread\./);
+  await expect(composer).toHaveValue('Unsent draft for the second thread.');
+  await expect(page.locator('#draft-origin')).toContainText(newer.thread_id.slice(0, 12));
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+  const saved = await feedbackSnapshot(request, artifact, published.revision_id);
+  expect(saved.threads.map(item => item.comments.map(comment => comment.body))).toEqual([
+    ['First thread.', 'Saved to the first thread.'],
+    ['Second thread.'],
+  ]);
+});
+
+test('a late send preserves a quote edited during the request until it is confirmed again', async ({ page, request }) => {
+  const artifact = 'pending-quote-edit';
+  const published = await publish(request, artifact, 'POST', { 'index.html': '<p>Quote draft.</p>' });
+  await page.goto(latest(artifact));
+  const button = name => page.getByRole('button', { name, exact: true });
+  await button('Comments').click();
+  const quote = page.getByRole('textbox', { name: 'Unverified quote' });
+  const body = page.getByRole('textbox', { name: 'Comment', exact: true });
+  await quote.fill('Original quote.');
+  await button('Review quote and destination').click();
+  await button('Confirm context').click();
+  await body.fill('The body stays the same.');
+  const committed = deferred();
+  const release = deferred();
+  const attempts = [];
+  await page.route(`**/_aidrop/review/projects/${project}/artifacts/${artifact}/feedback`, async route => {
+    attempts.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    committed.resolve(response.status());
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  await button('Send').click();
+  try {
+    expect(await committed.promise).toBe(201);
+    await quote.fill('Edited quote.');
+  } finally {
+    release.resolve();
+  }
+  await expect(page.locator('#feedback-status')).toContainText('Comment sent to');
+  await expect(quote).toBeFocused();
+  await expect(quote).toHaveValue('Edited quote.');
+  await expect(body).toHaveValue('The body stays the same.');
+  await expect(button('Send')).toBeDisabled();
+  expect(attempts).toHaveLength(1);
+
+  await button('Review quote and destination').click();
+  await expect(page.locator('#selection-quote')).toHaveText('Edited quote.');
+  await button('Confirm context').click();
+  await button('Send').click();
+  await expect(body).toBeHidden();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1].operation_id).not.toBe(attempts[0].operation_id);
+  const saved = await feedbackSnapshot(request, artifact, published.revision_id);
+  expect(saved.threads.map(item => item.thread.context.anchor.live_hint.quote)).toEqual([
+    'Original quote.', 'Edited quote.',
+  ]);
+});
 
 async function draftPresentation(page) {
   return {
@@ -553,6 +718,26 @@ test('pinned thread and reply cursors reach later pages and recover after concur
   await expect(page.locator('#comment-list')).toContainText('Concurrent reply');
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(page.locator('#draft-origin')).toContainText(firstThread.slice(0, 12));
+
+  // Reopen the first page before sending a reply that belongs beyond it.
+  await page.locator('.thread-button').first().click();
+  await expect(page.locator('.comment-card')).toHaveCount(firstPageCount);
+  await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Saved beyond the first page.');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  const sent = page.locator('#comment-list').getByText('Saved beyond the first page.', { exact: true });
+  await expect(sent).toBeVisible();
+  const moreReplies = page.getByRole('button', { name: 'Load more replies' });
+  const firstPageReload = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname.endsWith(`/threads/${firstThread}/comments`) &&
+      response.request().method() === 'GET' && !url.searchParams.has('cursor');
+  });
+  await moreReplies.click();
+  await firstPageReload;
+  await expect(sent).toBeVisible();
+  await moreReplies.click();
+  await expect(page.locator('.comment-card')).toHaveCount(23);
+  await expect(sent).toHaveCount(1);
 });
 
 test('obsolete reply continuations cannot release or change the current thread in either response order', async ({ page, request }) => {
@@ -919,7 +1104,7 @@ test('the shared shell keeps R1 context, drafts and explicit writes through host
   await page.getByRole('button', { name: 'Reply' }).click();
   await page.locator('#comment-body').fill('A reply through the trusted shell.');
   await page.getByRole('button', { name: 'Send' }).click();
-  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+  await expect(page.locator('#feedback-status')).toContainText('Reply sent to');
   const comments = await request.get(`${feedbackBase}/threads/${thread.thread_id}/comments?revision_id=${r1.revision_id}`);
   expect((await comments.json()).comments).toHaveLength(2);
 
@@ -1113,8 +1298,9 @@ test('Back and Forward restore pinned revision context from a pinned entry after
 
 test('oversized supplied quote stays editable and cannot be confirmed', async ({ page, request }) => {
   const longText = 'x'.repeat(1600);
+  const target = await publishMarkdown(request, 'selection-limit-target', '# Another artifact');
   await publish(request, 'selection-limit', 'POST', {
-    'index.html': `<!doctype html><html><body><p id="short">Old usable quote.</p><p id="long">${longText}</p></body></html>`,
+    'index.html': `<!doctype html><html><body><p id="short">Old usable quote.</p><p id="long">${longText}</p><a href="${latest('selection-limit-target')}">Another artifact</a></body></html>`,
   });
   await page.goto(latest('selection-limit'));
   await page.getByRole('button', { name: 'Comments' }).click();
@@ -1132,6 +1318,17 @@ test('oversized supplied quote stays editable and cannot be confirmed', async ({
   await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
   await expect(page.locator('#quote-error')).toContainText('1,500 UTF-8 bytes');
   await expect(page.locator('#draft-section')).toBeHidden();
+
+  await page.frameLocator('#artifact-frame').getByRole('link', { name: 'Another artifact' }).click();
+  await page.getByRole('button', { name: 'Open linked artifact' }).click();
+  await expect(page.locator('#review-shell')).toHaveAttribute('data-revision-id', target.revision_id);
+  await page.goBack();
+  const quote = page.getByRole('textbox', { name: 'Unverified quote' });
+  await expect(quote).toHaveValue(longText);
+  await expect(quote).toBeEditable();
+  await expect.soft(quote).toHaveAccessibleDescription(/1,500 UTF-8 bytes/, { timeout: 1000 });
+  await page.getByRole('button', { name: 'Review quote and destination' }).click();
+  await expect(page.getByRole('button', { name: 'Confirm context' })).toBeHidden();
 });
 
 test('same-frame, outside-namespace, stale and replayed hints cannot change authoring or saved drafts', async ({ page, request }) => {
@@ -1266,7 +1463,7 @@ test('same-frame, outside-namespace, stale and replayed hints cannot change auth
   expect(attempts).toEqual([savedRequest]);
 
   await page.getByRole('button', { name: 'Retry saved send' }).click();
-  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+  await expect(page.locator('#feedback-status')).toContainText('Comment sent');
   expect(attempts).toEqual([savedRequest, savedRequest]);
   expect(attempts[0]).toMatchObject({
     artifact_id: site.artifact_id,
@@ -1540,7 +1737,7 @@ test('stored projection can be selected and confirmed with keyboard input', asyn
   await expect(page.locator('#draft-origin')).toContainText('index.html');
   await page.locator('#comment-body').fill('Keyboard selected the stored source.');
   await page.getByRole('button', { name: 'Send' }).click();
-  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+  await expect(page.locator('#feedback-status')).toContainText('Comment sent to');
 
   const saved = await feedbackSnapshot(request, 'keyboard-source', identity.revision_id);
   expect(saved.summary).toMatchObject({ thread_count: 1, comment_count: 1 });
@@ -1581,7 +1778,7 @@ test('stored ZIP selection survives keyboard focus transfer through Send', async
   await page.keyboard.type(body);
   await reachWithKeyboard(page, page.getByRole('button', { name: 'Send' }));
   await page.keyboard.press('Enter');
-  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+  await expect(page.locator('#feedback-status')).toContainText('Comment sent to');
 
   const saved = await feedbackSnapshot(request, 'keyboard-stored-transfer', identity.revision_id);
   expect(saved.threads).toHaveLength(1);
@@ -1620,7 +1817,7 @@ test('Markdown source selection survives keyboard focus transfer through Send', 
   await page.keyboard.type(body);
   await reachWithKeyboard(page, page.getByRole('button', { name: 'Send' }));
   await page.keyboard.press('Enter');
-  await expect(page.locator('#retry-status')).toContainText('Comment sent.');
+  await expect(page.locator('#feedback-status')).toContainText('Comment sent to');
 
   const saved = await feedbackSnapshot(request, 'keyboard-markdown-transfer', identity.revision_id);
   expect(saved.threads).toHaveLength(1);
