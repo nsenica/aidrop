@@ -315,6 +315,79 @@ test('departing HTML and replayed selection traffic cannot become Markdown conte
   await expect(page.locator('#comment-body')).toHaveValue('Existing HTML draft.');
 });
 
+test('Markdown context expires when its iframe navigates before the destination finishes loading', async ({ page, request }) => {
+  const zip = 'markdown-departure-zip';
+  const markdown = 'markdown-departure';
+  const quote = 'Select this Markdown passage.';
+  const destination = await publish(request, zip, 'POST', {
+    'index.html': `<!doctype html><html><body><h1>ZIP destination</h1>
+      <button onclick="this.textContent = 'Clicked'">Interact</button><img src="held.svg" alt="Pending image"></body></html>`,
+    'held.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>',
+  });
+  const destinationPath = `${revision(zip, destination.revision_id)}/content/`;
+  const identity = await publishMarkdown(request, markdown, `${quote}\n\n[Open ZIP page](${destinationPath})\n`);
+  const held = deferred();
+  await page.route(`**${destinationPath}held.svg`, async route => {
+    await held.promise;
+    await route.continue();
+  });
+  await page.goto(latest(markdown));
+  await page.getByRole('button', { name: 'Comments' }).click();
+  await page.getByRole('button', { name: 'Comment on this revision' }).click();
+  await page.locator('#comment-body').fill('Keep this confirmed draft.');
+  const draft = await draftPresentation(page);
+  const feedback = await feedbackSnapshot(request, markdown, identity.revision_id);
+  const frame = page.frameLocator('#artifact-frame');
+  const confirm = page.getByRole('button', { name: 'Confirm context' });
+  await dragMarkdown(page, frame, quote, quote);
+  await expect(confirm).toBeVisible();
+  await expect(page.locator('#selection-quote')).toHaveText(quote);
+
+  try {
+    await frame.getByRole('link', { name: 'Open ZIP page' }).click();
+    await expect(frame.getByRole('heading', { name: 'ZIP destination' })).toBeVisible();
+    await frame.getByRole('button', { name: 'Interact' }).click();
+    await expect(frame.getByRole('button', { name: 'Clicked' })).toBeVisible();
+    expect(await frame.getByAltText('Pending image').evaluate(image => image.complete)).toBe(false);
+    await expect(confirm).toBeHidden();
+    await expect(page.locator('#selection-suggestion')).toBeHidden();
+    expect(await draftPresentation(page)).toEqual(draft);
+    expect(await feedbackSnapshot(request, markdown, identity.revision_id)).toEqual(feedback);
+  } finally {
+    held.resolve();
+  }
+
+  await page.evaluate(() => history.back());
+  await expect(frame.getByRole('article', { name: 'Rendered Markdown' })).toContainText(quote);
+  await expect(confirm).toBeHidden();
+  await dragMarkdown(page, frame, quote, quote);
+  await expect(confirm).toBeVisible();
+
+  await page.evaluate(() => history.forward());
+  await expect(frame.getByRole('heading', { name: 'ZIP destination' })).toBeVisible();
+  await expect(confirm).toBeHidden();
+  expect(await draftPresentation(page)).toEqual(draft);
+
+  await page.evaluate(() => history.back());
+  await expect(frame.getByRole('article', { name: 'Rendered Markdown' })).toContainText(quote);
+  await expect(confirm).toBeHidden();
+  await dragMarkdown(page, frame, quote, quote);
+  await confirm.click();
+  await expect(page.locator('#draft-origin')).toContainText(quote);
+  await page.locator('#comment-body').fill('New pinned Markdown context after Back.');
+  expect(await feedbackSnapshot(request, markdown, identity.revision_id)).toEqual(feedback);
+  await page.locator('#send-comment').click();
+  await expect(page.locator('#draft-section')).toBeHidden();
+  const saved = await feedbackSnapshot(request, markdown, identity.revision_id);
+  expect(saved.threads).toHaveLength(1);
+  expect(saved.threads[0].thread.context.anchor).toMatchObject({
+    type: 'markdown_rendered',
+    markdown_rendered: { quote, origin: { artifact_id: identity.artifact_id, revision_id: identity.revision_id } },
+  });
+  expect(saved.threads[0].comments[0].body).toBe('New pinned Markdown context after Back.');
+  expect((await feedbackSnapshot(request, zip, destination.revision_id)).threads).toEqual([]);
+});
+
 test('stored candidates expire on file changes and unsupported replacement ranges; collapse restores preview width and draft', async ({ page, request }) => {
   const r1 = await publish(request, 'selection-lifecycle', 'POST', reviewSite('R1'));
   await page.setViewportSize({ width: 1024, height: 768 });

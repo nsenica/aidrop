@@ -384,10 +384,28 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
       const selectionToken = /^#aidrop-review-selection-([a-f0-9]{32})$/.exec(location.hash)?.[1];
       let pendingSourceRange;
       let gesture = "";
-      const post = message => {
-        if (selectionToken && window.parent !== window) window.parent.postMessage({...message, selectionToken}, "*");
-      };
-      window.addEventListener("load", () => window.setTimeout(() => post({type:"aidrop-review-selection-ready"}), 0));
+      let selectionPort = null;
+      if (selectionToken && window.parent !== window) {
+        // The frame's WindowProxy survives navigation. Give each visit to this
+        // document its own port, including a return through session history.
+        window.addEventListener("pageshow", () => {
+          const {port1, port2} = new MessageChannel();
+          selectionPort = port1;
+          port1.onmessage = ({data}) => {
+            if (selectionPort === port1 && data.type === "confirm") {
+              port1.postMessage({type:"confirmed", id:data.id});
+            }
+          };
+          window.parent.postMessage({type:"aidrop-review-selection-ready", selectionToken}, "*", [port2]);
+        });
+        window.addEventListener("pagehide", () => {
+          const port = selectionPort;
+          selectionPort = null;
+          gesture = "";
+          port?.postMessage({type:"departed"});
+        });
+      }
+      const post = message => selectionPort?.postMessage(message);
       const send = (anchor, terminal = false) => {
         post({type:"aidrop-review-selection", anchor, terminal});
       };

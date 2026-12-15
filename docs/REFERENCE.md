@@ -205,8 +205,10 @@ Markdown rendered or original-source selections likewise retire an older
 suggestion and show the length limit with shorter-selection, original-source,
 and revision-comment options.
 The shell accepts Markdown selection notices only from the active rendered
-document for its pinned revision. Switching artifacts or navigating the
-embedded document retires that selection authority and any pending suggestion.
+document for its pinned revision. Leaving that document clears its pending
+selection even while the next page is still loading. Back or Forward to the
+pinned Markdown document lets the reviewer make a new selection. Confirmed
+drafts keep their captured context.
 The Chromium checks include ordinary publisher widgets, repeated selections,
 generated module text and native selection or copy with no shell mutation.
 The injected bridge only suggests eligible cross-artifact navigation. A

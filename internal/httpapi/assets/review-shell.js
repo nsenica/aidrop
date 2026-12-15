@@ -57,13 +57,9 @@
     projectionGesture: null,
     quoteInputs: new Map(),
     markdownSelectionToken: shell.dataset.format === "text/markdown" ? shell.dataset.selectionToken : "",
-    markdownSelectionReady: false,
+    markdownSelectionPort: null,
+    markdownConfirmation: null,
   };
-
-  frame.addEventListener("load", () => {
-    if (state.markdownSelectionReady) setPendingSelection({status: "idle"});
-    state.markdownSelectionReady = false;
-  });
 
   history.replaceState({reviewShell: true, context: {...state.context}}, "", location.href);
 
@@ -505,6 +501,7 @@
 
   function setPendingSelection(next) {
     state.pendingSelection = next;
+    state.markdownConfirmation = null;
     suggestion.hidden = next.status === "idle" || next.quiet === true;
     confirmSelection.hidden = next.status !== "available";
     if (next.status === "idle") return;
@@ -533,7 +530,21 @@
 
   confirmSelection.addEventListener("click", () => {
     const pending = state.pendingSelection;
-    if (pending.status !== "available" || state.projectionGesture || !sameRevision(pending.context, state.context)) return;
+    if (pending.status !== "available") return;
+    if (pending.anchor.type === "markdown_source" || pending.anchor.type === "markdown_rendered") {
+      const port = state.markdownSelectionPort;
+      if (!port || state.markdownConfirmation) return;
+      // The departing document stops answering before the shell sees its pagehide message.
+      const id = operationId();
+      state.markdownConfirmation = {id, pending};
+      port.postMessage({type: "confirm", id});
+      return;
+    }
+    confirmPendingSelection(pending);
+  });
+
+  function confirmPendingSelection(pending) {
+    if (state.pendingSelection !== pending || state.projectionGesture || !sameRevision(pending.context, state.context)) return;
     if (pending.anchor.type === "live_hint" && (quoteInput.value !== pending.anchor.live_hint.quote || quoteProblem(quoteInput.value))) return;
     if (hasPendingStoredProjection()) {
       const source = pending.anchor.stored_projection;
@@ -555,7 +566,7 @@
       }
     }
     startDraft(pending.anchor, "create", null, pending.context);
-  });
+  }
   document.getElementById("dismiss-selection").addEventListener("click", () => {
     setPendingSelection({status: "idle"});
   });
@@ -570,35 +581,44 @@
     return null;
   }
 
-  window.addEventListener("message", event => {
-    if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
-    const markdownMessage = state.context.format === "text/markdown" &&
-      state.markdownSelectionToken && event.data.selectionToken === state.markdownSelectionToken;
-    if (markdownMessage && event.data.type === "aidrop-review-selection-ready") {
-      state.markdownSelectionReady = true;
+  function retireMarkdownSelection() {
+    if (!state.markdownSelectionPort) return;
+    state.markdownSelectionPort.close();
+    state.markdownSelectionPort = null;
+    setPendingSelection({status: "idle"});
+  }
+
+  function receiveMarkdownSelection(port, message) {
+    if (port !== state.markdownSelectionPort || !message || typeof message !== "object") return;
+    if (message.type === "departed") {
+      retireMarkdownSelection();
       return;
     }
-    const activeMarkdown = markdownMessage && state.markdownSelectionReady;
-    if (activeMarkdown && event.data.type === "aidrop-review-selection-begin") {
+    if (message.type === "confirmed") {
+      const confirmation = state.markdownConfirmation;
+      if (confirmation && confirmation.id === message.id) confirmPendingSelection(confirmation.pending);
+      return;
+    }
+    if (message.type === "aidrop-review-selection-begin") {
       if (!hasTrustedStoredSelection()) showSelectionUnavailable("Selection in progress. Complete it to review the new context, or comment on the revision.", "selecting");
       return;
     }
-    if (activeMarkdown && event.data.type === "aidrop-review-selection-unavailable" &&
-        typeof event.data.reason === "string" && /^[a-z_]{1,40}$/.test(event.data.reason) && event.data.reason !== "selection_too_large") {
-      if (!hasTrustedStoredSelection()) showSelectionUnavailable(`The Markdown selection is unavailable (${event.data.reason}). Choose original source or comment on the revision.`);
+    if (message.type === "aidrop-review-selection-unavailable" &&
+        typeof message.reason === "string" && /^[a-z_]{1,40}$/.test(message.reason) && message.reason !== "selection_too_large") {
+      if (!hasTrustedStoredSelection()) showSelectionUnavailable(`The Markdown selection is unavailable (${message.reason}). Choose original source or comment on the revision.`);
       return;
     }
-    if (activeMarkdown && event.data.type === "aidrop-review-selection-unavailable" && event.data.reason === "selection_too_large") {
+    if (message.type === "aidrop-review-selection-unavailable" && message.reason === "selection_too_large") {
       if (hasTrustedStoredSelection()) return;
       showSelectionUnavailable("This Markdown selection exceeds the supported 1,500-byte limit. Select a shorter range, open the original source for a rendered selection, or comment on this revision.");
       return;
     }
-    if (activeMarkdown && event.data.type === "aidrop-review-selection") {
-      const anchor = messageAnchor(event.data.anchor);
+    if (message.type === "aidrop-review-selection") {
+      const anchor = messageAnchor(message.anchor);
       if (hasTrustedStoredSelection()) return;
       if (!anchor) {
-        const quote = event.data.anchor?.markdown_source?.quote ?? event.data.anchor?.markdown_rendered?.quote;
-        if (state.context.format === "text/markdown" && event.data.terminal === true &&
+        const quote = message.anchor?.markdown_source?.quote ?? message.anchor?.markdown_rendered?.quote;
+        if (message.terminal === true &&
             typeof quote === "string" && new TextEncoder().encode(quote).length > 1500) {
           showSelectionUnavailable("This Markdown selection exceeds the supported 1,500-byte limit. Select a shorter range, open the original source for a rendered selection, or comment on this revision.");
         }
@@ -607,6 +627,17 @@
       const label = anchor.type === "markdown_source" ? "Original Markdown source (server checks exact bytes)" :
         "Rendered Markdown selection (server checks the mapping)";
       showSuggestion(anchor, label, "This is a pending suggestion. The shell's selected revision remains authoritative.");
+    }
+  }
+
+  window.addEventListener("message", event => {
+    if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
+    if (event.data.type === "aidrop-review-selection-ready" && state.context.format === "text/markdown" &&
+        state.markdownSelectionToken && event.data.selectionToken === state.markdownSelectionToken && event.ports.length === 1) {
+      retireMarkdownSelection();
+      const [port] = event.ports;
+      state.markdownSelectionPort = port;
+      port.onmessage = ({data}) => receiveMarkdownSelection(port, data);
       return;
     }
     if (event.data.type === "aidrop-review-navigation" && typeof event.data.href === "string" && event.data.href.length <= 2048) {
@@ -654,7 +685,7 @@
 
   function applyContext(next) {
     state.markdownSelectionToken = "";
-    state.markdownSelectionReady = false;
+    retireMarkdownSelection();
     state.context = next;
     setPendingSelection({status: "idle"});
     showQuoteForContext();
