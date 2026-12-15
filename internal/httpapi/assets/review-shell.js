@@ -37,7 +37,7 @@
     context: readContext(shell),
     drafts: [],
     activeDraftId: "",
-    pendingAnchor: null,
+    pendingSelection: {status: "idle"},
     pendingNavigation: "",
     projection: null,
     projectionDisplayBlocks: [],
@@ -456,29 +456,29 @@
     return null;
   }
 
-  function showSuggestion(anchor, label, details = "") {
-    const capturedContext = {...state.context};
-    state.pendingAnchor = {anchor, context: capturedContext};
-    suggestionLabel.textContent = label;
-    suggestionQuote.textContent = anchor.type === "live_hint" ? anchor.live_hint.quote :
-      anchor.markdown_source ? anchor.markdown_source.quote : anchor.markdown_rendered ? anchor.markdown_rendered.quote :
-      anchor.stored_projection ? anchor.stored_projection.quote : "";
-    suggestionDetails.textContent = `${details} Selected context: ${formatRevision(capturedContext)}.`;
-    confirmSelection.hidden = false;
-    suggestion.hidden = false;
+  function setPendingSelection(next) {
+    state.pendingSelection = next;
+    suggestion.hidden = next.status === "idle" || next.quiet === true;
+    confirmSelection.hidden = next.status !== "available";
+    if (next.status === "idle") return;
+    suggestionLabel.textContent = next.status === "available" ? next.label : "Selection unavailable";
+    suggestionQuote.textContent = next.status === "available" ? next.quote : "";
+    suggestionDetails.textContent = `${next.details} Selected context: ${formatRevision(next.context)}.`;
   }
 
-  function showSelectionUnavailable(reason) {
-    state.pendingAnchor = null;
-    suggestionLabel.textContent = "Selection unavailable";
-    suggestionQuote.textContent = "";
-    suggestionDetails.textContent = `${reason} Selected context: ${formatRevision(state.context)}.`;
-    confirmSelection.hidden = true;
-    suggestion.hidden = false;
+  function showSuggestion(anchor, label, details = "") {
+    const quote = anchor.type === "live_hint" ? anchor.live_hint.quote :
+      anchor.markdown_source ? anchor.markdown_source.quote : anchor.markdown_rendered ? anchor.markdown_rendered.quote :
+      anchor.stored_projection ? anchor.stored_projection.quote : "";
+    setPendingSelection({status: "available", anchor, context: {...state.context}, label, quote, details});
+  }
+
+  function showSelectionUnavailable(reason, status = "unavailable", quiet = false) {
+    setPendingSelection({status, context: {...state.context}, details: reason, quiet});
   }
 
   function hasPendingStoredProjection() {
-    return state.pendingAnchor && state.pendingAnchor.anchor.type === "stored_projection";
+    return state.pendingSelection.status === "available" && state.pendingSelection.anchor.type === "stored_projection";
   }
 
   function hasTrustedStoredSelection() {
@@ -486,23 +486,20 @@
   }
 
   confirmSelection.addEventListener("click", () => {
-    if (!state.pendingAnchor || state.projectionGesture || !sameRevision(state.pendingAnchor.context, state.context)) return;
+    const pending = state.pendingSelection;
+    if (pending.status !== "available" || state.projectionGesture || !sameRevision(pending.context, state.context)) return;
     if (hasPendingStoredProjection()) {
-      const source = state.pendingAnchor.anchor.stored_projection;
+      const source = pending.anchor.stored_projection;
       if (!state.projection || source.file_path !== state.projection.file_path || source.file_sha256 !== state.projection.file_sha256) {
         showSelectionUnavailable("The stored source changed. Select text again or comment on the revision.");
         return;
       }
     }
-    const pending = state.pendingAnchor;
-    state.pendingAnchor = null;
-    suggestion.hidden = true;
+    setPendingSelection({status: "idle"});
     startDraft(pending.anchor, "create", null, pending.context);
   });
   document.getElementById("dismiss-selection").addEventListener("click", () => {
-    state.pendingAnchor = null;
-    suggestion.hidden = true;
-    confirmSelection.hidden = false;
+    setPendingSelection({status: "idle"});
   });
 
   function messageAnchor(anchor) {
@@ -519,7 +516,7 @@
   window.addEventListener("message", event => {
     if (event.source !== frame.contentWindow || !event.data || typeof event.data !== "object") return;
     if (event.data.type === "aidrop-review-selection-begin") {
-      if (!hasTrustedStoredSelection()) showSelectionUnavailable("Selection in progress. Complete it to review the new context, or comment on the revision.");
+      if (!hasTrustedStoredSelection()) showSelectionUnavailable("Selection in progress. Complete it to review the new context, or comment on the revision.", "selecting");
       return;
     }
     if (state.context.format === "text/markdown" && event.data.type === "aidrop-review-selection-unavailable" &&
@@ -602,10 +599,8 @@
 
   function applyContext(next) {
     state.context = next;
-    state.pendingAnchor = null;
+    setPendingSelection({status: "idle"});
     state.projectionGesture = null;
-    suggestion.hidden = true;
-    confirmSelection.hidden = false;
     state.pendingNavigation = "";
     navigationSuggestion.hidden = true;
     state.projectionGeneration += 1;
@@ -712,9 +707,7 @@
     const generation = ++state.projectionGeneration;
     state.projectionGesture = null;
     if (hasPendingStoredProjection()) {
-      state.pendingAnchor = null;
-      suggestion.hidden = true;
-      confirmSelection.hidden = false;
+      setPendingSelection({status: "idle"});
     }
     state.projection = null;
     state.projectionDisplayBlocks = [];
@@ -793,7 +786,8 @@
 
   function beginProjectionSelection(area) {
     state.projectionGesture = {area, projection: state.projection, context: {...state.context}};
-    if (hasPendingStoredProjection()) showSelectionUnavailable("Selection in progress. Complete it to review the new stored text, or comment on the revision.");
+    const quiet = state.pendingSelection.status === "idle";
+    showSelectionUnavailable("Selection in progress. Complete it to review the new stored text, or comment on the revision.", "selecting", quiet);
   }
 
   function completeProjectionSelection() {

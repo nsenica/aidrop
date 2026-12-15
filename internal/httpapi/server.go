@@ -645,11 +645,15 @@ document.addEventListener("click", function (event) {
 </script>`
 
 const revisionReviewBridge = `<script data-aidrop-review-bridge>
+(() => {
+"use strict";
 let reviewGesture = "";
 let reviewTimer;
 let lastReviewQuote = "";
 let reviewInterrupted = false;
+let reviewCompletionPending = false;
 function reviewSelection() {
+  reviewCompletionPending = false;
   const selection = window.getSelection();
   const quote = selection && selection.rangeCount === 1 ? selection.toString() : "";
   lastReviewQuote = quote;
@@ -665,20 +669,26 @@ function reviewSelection() {
 }
 function beginReviewSelection(kind) {
   clearTimeout(reviewTimer);
+  reviewCompletionPending = false;
   reviewInterrupted = false;
   reviewGesture = kind;
   window.parent.postMessage({type:"aidrop-review-selection-begin"}, "*");
+}
+function beginPointerSelection(event, kind) {
+  if (event.target instanceof Element && event.target.closest("a,button,input,select,textarea,summary")) return;
+  beginReviewSelection(kind);
 }
 function completeReviewSelection(kind) {
   if (reviewGesture !== kind) return;
   reviewGesture = "";
   clearTimeout(reviewTimer);
+  reviewCompletionPending = true;
   reviewTimer = setTimeout(reviewSelection, 0);
 }
-document.addEventListener("mousedown", function () { beginReviewSelection("mouse"); });
-document.addEventListener("touchstart", function () { beginReviewSelection("touch"); }, {passive:true});
-document.addEventListener("mouseup", function () { completeReviewSelection("mouse"); });
-document.addEventListener("touchend", function () { completeReviewSelection("touch"); });
+document.addEventListener("mousedown", function (event) { beginPointerSelection(event, "mouse"); }, true);
+document.addEventListener("touchstart", function (event) { beginPointerSelection(event, "touch"); }, {capture:true, passive:true});
+document.addEventListener("mouseup", function () { completeReviewSelection("mouse"); }, true);
+document.addEventListener("touchend", function () { completeReviewSelection("touch"); }, true);
 document.addEventListener("touchcancel", function () {
   if (reviewGesture) {
     reviewGesture = "";
@@ -686,12 +696,12 @@ document.addEventListener("touchcancel", function () {
     clearTimeout(reviewTimer);
     window.parent.postMessage({type:"aidrop-review-selection-unavailable", reason:"interrupted_selection"}, "*");
   }
-});
+}, true);
 document.addEventListener("keydown", function (event) {
   const rangeKey = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(event.key);
   if ((event.shiftKey && rangeKey) || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a")) beginReviewSelection("keyboard");
-});
-document.addEventListener("keyup", function () { completeReviewSelection("keyboard"); });
+}, true);
+document.addEventListener("keyup", function () { completeReviewSelection("keyboard"); }, true);
 window.addEventListener("blur", function () {
   if (reviewGesture) {
     reviewGesture = "";
@@ -701,7 +711,7 @@ window.addEventListener("blur", function () {
   }
 });
 document.addEventListener("selectionchange", function () {
-  if (reviewGesture || reviewInterrupted) return;
+  if (reviewGesture || reviewInterrupted || reviewCompletionPending) return;
   clearTimeout(reviewTimer);
   const selection = window.getSelection();
   const quote = selection && selection.rangeCount === 1 ? selection.toString() : "";
@@ -709,6 +719,10 @@ document.addEventListener("selectionchange", function () {
   window.parent.postMessage({type:"aidrop-review-selection-begin"}, "*");
   reviewTimer = setTimeout(reviewSelection, 80);
 });
+})();
+// Navigation remains independent of selection capture and its terminal outcome.
+(() => {
+"use strict";
 document.addEventListener("click", function (event) {
   if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const target = event.target instanceof Element ? event.target.closest("a[href]") : null;
@@ -723,6 +737,7 @@ document.addEventListener("click", function (event) {
     window.parent.postMessage({type:"aidrop-review-navigation", href:destination.href}, "*");
   } catch (_) {}
 });
+})();
 </script>`
 
 func injectPublicArtifactNavigation(contents []byte) []byte {

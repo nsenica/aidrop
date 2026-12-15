@@ -202,6 +202,13 @@ An empty or interrupted gesture ends with an explicit fallback. Oversized
 Markdown rendered or original-source selections likewise retire an older
 suggestion and show the length limit with shorter-selection, original-source,
 and revision-comment options.
+The supported Chromium checks include ordinary publisher globals, widgets that
+handle mouse release, repeated selections, generated module text, and native
+selection followed by trusted confirmation and saved feedback. The injected
+bridge keeps its state private and observes normal text-selection completion
+without changing publisher event handlers. A publisher that blocks the bridge
+with CSP, stops earlier capture listeners, or uses unsupported custom selection
+behavior still needs trusted stored text or revision-only feedback.
 
 The declared stored-text support is the bounded subset in
 [`HTML_PROJECTION.md`](HTML_PROJECTION.md). The browser tests exercise the Go
