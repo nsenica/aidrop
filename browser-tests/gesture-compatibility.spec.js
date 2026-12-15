@@ -96,8 +96,9 @@ test('quote byte limits reject without clipping', async ({page, request}) => {
   await page.getByRole('button',{name:'Confirm context'}).click();
   const body = page.getByRole('textbox',{name:'Comment',exact:true});
   await body.fill('😀'.repeat(1025));
+  await expect(body).toHaveAccessibleDescription(/4,096 UTF-8 bytes/);
   await page.getByRole('button',{name:'Send',exact:true}).click();
-  await expect(page.locator('#retry-status')).toContainText('4,096 UTF-8 bytes');
+  await expect(body).toBeFocused();
   await expect(body).toHaveValue('😀'.repeat(1025));
 });
 

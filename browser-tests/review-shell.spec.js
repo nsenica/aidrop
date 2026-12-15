@@ -92,6 +92,96 @@ async function feedbackSnapshot(request, artifact, revisionId) {
   return { summary, threads };
 }
 
+for (const inputMethod of ['typing', 'paste']) {
+  test(`oversized native comment ${inputMethod} stays editable and only corrected text persists`, async ({ page, context, request }) => {
+    const artifact = `body-limit-${inputMethod}`;
+    const published = await publishMarkdown(request, artifact, 'Comment limit fixture.');
+    const posted = [];
+    page.on('request', outgoing => {
+      if (outgoing.method() === 'POST' && outgoing.url().endsWith(`/artifacts/${artifact}/feedback`)) {
+        posted.push(outgoing.postDataJSON());
+      }
+    });
+    await page.goto(latest(artifact));
+    await page.getByRole('button', { name: 'Comments' }).click();
+    await page.getByRole('button', { name: 'Comment on this revision' }).click();
+
+    const body = page.getByRole('textbox', { name: 'Comment', exact: true });
+    const send = page.getByRole('button', { name: 'Send', exact: true });
+    const prefix = 'x'.repeat(4095);
+    const ending = ' final words';
+    const oversized = prefix + ending;
+    if (inputMethod === 'typing') {
+      await body.fill(prefix);
+      await body.press('End');
+      await body.pressSequentially(ending);
+    } else {
+      await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+      await page.evaluate(value => navigator.clipboard.writeText(value), oversized);
+      await body.press('Control+v');
+    }
+
+    await expect(body).toHaveValue(oversized);
+    await expect(body).toHaveAttribute('aria-invalid', 'true');
+    await expect(body).toHaveAccessibleDescription(/4,096 UTF-8 bytes/);
+    await send.click();
+    await expect(body).toBeFocused();
+    await expect(body).toHaveValue(oversized);
+    expect(posted).toHaveLength(0);
+    expect((await feedbackSnapshot(request, artifact, published.revision_id)).threads).toEqual([]);
+
+    // Remove the excess while retaining the words that formerly disappeared.
+    await body.press('Control+Home');
+    for (let index = 0; index < oversized.length - 4096; index += 1) {
+      await body.press('Delete');
+    }
+    const corrected = oversized.slice(-4096);
+    await expect(body).toHaveValue(corrected);
+    await expect(body).not.toHaveAttribute('aria-invalid', 'true');
+    await send.click();
+    await expect(page.locator('#retry-status')).toHaveText('Comment sent.');
+    expect(posted).toHaveLength(1);
+    expect(posted[0]).toMatchObject({ revision_id: published.revision_id, body: corrected });
+    const saved = await feedbackSnapshot(request, artifact, published.revision_id);
+    expect(saved.threads).toHaveLength(1);
+    expect(saved.threads[0].comments.map(comment => comment.body)).toEqual([corrected]);
+  });
+}
+
+for (const format of ['HTML', 'Markdown']) {
+  test(`pinned ${format} links follow native navigation directly and need confirmation inside the shell`, async ({ page, request }) => {
+    const artifact = `direct-links-${format.toLowerCase()}`;
+    const destination = `${artifact}-target`;
+    const target = await publishMarkdown(request, destination, '# Linked destination');
+    const linkURL = latest(destination);
+    let source;
+    if (format === 'Markdown') {
+      source = await publishMarkdown(request, artifact, `[Linked artifact](${linkURL})`);
+    } else {
+      const response = await request.post(management(artifact), {
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'text/html' },
+        data: `<!doctype html><a href="${linkURL}">Linked artifact</a>`,
+      });
+      expect(response.status()).toBe(201);
+      source = await response.json();
+    }
+    const pinned = revision(artifact, source.revision_id);
+    const response = await page.goto(`${pinned}/content/`);
+    expect(response.headers()['content-security-policy']).toMatch(/(?:^|; )sandbox allow-scripts(?:;|$)/);
+    await page.getByRole('link', { name: 'Linked artifact' }).click();
+    await expect(page).toHaveURL(baseURL + linkURL);
+    await expect(page.locator('#review-shell')).toHaveAttribute('data-revision-id', target.revision_id);
+
+    await page.goto(`${pinned}/preview/`);
+    await page.frameLocator('#artifact-frame').getByRole('link', { name: 'Linked artifact' }).click();
+    await expect(page.getByRole('button', { name: 'Open linked artifact' })).toBeVisible();
+    await expect(page).toHaveURL(`${baseURL}${pinned}/preview/`);
+    await expect(page.locator('#review-shell')).toHaveAttribute('data-revision-id', source.revision_id);
+    await page.getByRole('button', { name: 'Open linked artifact' }).click();
+    await expect(page.locator('#review-shell')).toHaveAttribute('data-revision-id', target.revision_id);
+  });
+}
+
 async function reachWithKeyboard(page, target, key = 'Tab') {
   for (let step = 0; step < 80; step += 1) {
     if (await target.evaluate(element => element.ownerDocument.activeElement === element)) return;

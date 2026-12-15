@@ -157,7 +157,9 @@ quote requires confirmation again. Blank or oversized quotes remain editable
 with an error; the browser reads no clipboard automatically. Native HTML/ZIP
 selection capture is deferred. Cross-artifact `/p/` links can be opened from the
 shell only after confirmation and resolve to the destination's latest
-supported preview. Supported relative links inside a ZIP remain pinned to its
+supported preview. When pinned HTML, ZIP or Markdown content is opened
+directly, ordinary links follow their normal browser destinations.
+Supported relative links inside a ZIP remain pinned to its
 selected revision. Browser-enforced root, external, base-URL, or unsupported
 navigation behavior can leave the revision or remain unavailable.
 Each in-shell history entry retains the immutable artifact and revision context
@@ -199,7 +201,9 @@ responses keep the original intent and operation ID available for retry; a
 definite rejection is shown and leaves the draft available for correction.
 Supplied quotes have a 1,500 UTF-8 byte limit. Their serialized anchor has a
 2,048 byte limit, the comment body a 4,096 UTF-8 byte limit, and the complete
-request an 8,192 byte limit. A pending trusted stored-text selection remains
+request an 8,192 byte limit. An oversized body stays fully editable, shows
+the limit beside the comment field, and must be shortened before a new send.
+A pending trusted stored-text selection remains
 available for confirmation while child-frame traffic arrives. Oversized
 Markdown rendered or original-source selections likewise retire an older
 suggestion and show the length limit with shorter-selection, original-source,

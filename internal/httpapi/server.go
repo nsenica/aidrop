@@ -646,6 +646,7 @@ document.addEventListener("click", function (event) {
 const revisionReviewBridge = `<script data-aidrop-review-bridge>
 (() => {
 "use strict";
+if (window.parent === window) return;
 document.addEventListener("click", function (event) {
   if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const target = event.target instanceof Element ? event.target.closest("a[href]") : null;

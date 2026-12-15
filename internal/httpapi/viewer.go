@@ -170,7 +170,8 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         <section id="draft-section" class="panel-section" aria-labelledby="draft-title" hidden>
           <h2 id="draft-title">Comment draft</h2>
           <p id="draft-origin" class="muted"></p>
-          <label for="comment-body">Comment<textarea id="comment-body" maxlength="4096"></textarea></label>
+          <label for="comment-body">Comment<textarea id="comment-body" aria-describedby="comment-body-error"></textarea></label>
+          <p id="comment-body-error" class="muted" role="status"></p>
           <div class="form-actions"><button id="send-comment" class="primary" type="button">Send</button><button id="close-draft" type="button">Close draft</button></div>
           <p id="retry-status" class="status" role="status" aria-live="polite"></p>
         </section>

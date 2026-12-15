@@ -502,6 +502,7 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
         openSource.hidden = true;
       });
       document.addEventListener("click", event => {
+        if (window.parent === window) return;
         if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
         if (!link || link.hasAttribute("download") || (link.target && link.target.toLowerCase() !== "_self")) return;
@@ -510,7 +511,7 @@ var pageTemplate = template.Must(template.New("markdown-page").Parse(`<!doctype 
           const destination = new URL(link.href, current);
           if (destination.origin !== current.origin || !destination.pathname.startsWith("/p/")) return;
           event.preventDefault();
-          if (window.parent !== window) window.parent.postMessage({type:"aidrop-review-navigation", href:destination.href}, "*");
+          window.parent.postMessage({type:"aidrop-review-navigation", href:destination.href}, "*");
         } catch (_) {}
       });
     })();

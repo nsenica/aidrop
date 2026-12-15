@@ -21,6 +21,7 @@
   const moreComments = document.getElementById("more-comments");
   const draftSection = document.getElementById("draft-section");
   const draftBody = document.getElementById("comment-body");
+  const draftBodyError = document.getElementById("comment-body-error");
   const draftOrigin = document.getElementById("draft-origin");
   const sendButton = document.getElementById("send-comment");
   const retryStatus = document.getElementById("retry-status");
@@ -441,11 +442,21 @@
     }
   }
 
+  function showDraftBodyLimit(body) {
+    const tooLong = utf8Bytes(body) > 4096;
+    const message = tooLong ? "The comment exceeds 4,096 UTF-8 bytes. Shorten it before sending." : "";
+    if (draftBodyError.textContent !== message) draftBodyError.textContent = message;
+    if (tooLong) draftBody.setAttribute("aria-invalid", "true");
+    else draftBody.removeAttribute("aria-invalid");
+    return tooLong;
+  }
+
   function renderDraft() {
     const draft = state.drafts.find(item => item.id === state.activeDraftId);
     draftSection.hidden = !draft;
     if (!draft) return;
     draftBody.value = draft.body;
+    showDraftBodyLimit(draft.body);
     const quote = draft.anchor?.live_hint?.quote ?? draft.anchor?.stored_projection?.quote ?? draft.anchor?.markdown_source?.quote ?? draft.anchor?.markdown_rendered?.quote;
     draftOrigin.textContent = `${draft.mode === "reply" ? `Reply to ${draft.threadId.slice(0, 12)}` : threadLabel({context:{anchor:draft.anchor}})}${quote ? ` · “${quote}”` : ""} · ${formatRevision(draft.context)} · as ${draft.author.author_name || "Anonymous"} (${draft.author.author_kind || "unknown"})`;
     sendButton.disabled = draft.inFlight || (draft.needsReconfirmation && !draft.pendingIntent);
@@ -461,6 +472,7 @@
     const draft = state.drafts.find(item => item.id === state.activeDraftId);
     if (!draft) return;
     draft.body = draftBody.value;
+    showDraftBodyLimit(draft.body);
     draft.notice = "";
     renderDrafts();
     if (draft.pendingIntent && draft.body !== draft.pendingIntent.body) {
@@ -967,6 +979,10 @@
         draftBody.focus();
         return;
       }
+      if (showDraftBodyLimit(draft.body)) {
+        draftBody.focus();
+        return;
+      }
       newIntent = {
         operationId: draft.operationId,
         body: draft.body,
@@ -990,11 +1006,6 @@
     let path = `${apiBase(intent.context)}/feedback`;
     if (intent.mode === "reply") path = `${apiBase(intent.context)}/threads/${encodeURIComponent(intent.threadId)}/comments`;
     if (intent.mode === "create") payload.anchor = intent.anchor;
-    if (utf8Bytes(intent.body) > 4096) {
-      retryStatus.textContent = "The comment exceeds 4,096 UTF-8 bytes. Shorten it before sending.";
-      draftBody.focus();
-      return;
-    }
     if (payload.anchor && utf8Bytes(JSON.stringify(payload.anchor)) > 2048) {
       retryStatus.textContent = "The serialized context exceeds 2,048 bytes. Choose shorter context.";
       return;
