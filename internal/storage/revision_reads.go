@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -256,11 +257,23 @@ func (r *Repository) readRevisionIndexWith(project, artifact string, read func(s
 }
 
 func validateRevisionIndex(head revisionHead, index revisionIndex) error {
+	return validateRevisionIndexWithContext(context.Background(), head, index)
+}
+
+func validateRevisionIndexWithContext(ctx context.Context, head revisionHead, index revisionIndex) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if index.ArtifactID != head.ArtifactID || len(index.IDs) == 0 || index.IDs[len(index.IDs)-1] != head.Latest {
 		return fmt.Errorf("%w: index does not match revision head", ErrCorrupt)
 	}
 	seen := make(map[string]struct{}, len(index.IDs))
-	for _, id := range index.IDs {
+	for i, id := range index.IDs {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if !ValidRevisionID(id) {
 			return fmt.Errorf("%w: invalid revision ID in index", ErrCorrupt)
 		}

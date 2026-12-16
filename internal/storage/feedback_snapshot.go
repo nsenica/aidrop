@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -139,27 +140,59 @@ func corruptFeedback(reason string) error {
 }
 
 func (s *feedbackSnapshot) validate(artifactID string, revisions []string) error {
+	return s.validateWithContext(context.Background(), artifactID, revisions)
+}
+
+func (s *feedbackSnapshot) validateWithContext(ctx context.Context, artifactID string, revisions []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.Schema != feedbackSchema || s.ArtifactID != artifactID || s.Version == 0 ||
 		s.Version != uint64(len(s.Events)) || len(s.Operations) != len(s.Events) || len(s.Threads) == 0 {
 		return corruptFeedback("incompatible schema, artifact or record counts")
 	}
 	retained := make(map[string]bool, len(revisions))
-	for _, id := range revisions {
+	for i, id := range revisions {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		retained[id] = true
 	}
 	s.retainedRevisions = make(map[string]struct{}, len(retained))
+	i := 0
 	for id := range retained {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		s.retainedRevisions[id] = struct{}{}
+		i++
 	}
+	i = 0
 	for id, thread := range s.Threads {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if !ValidRevisionID(id) || id != thread.ID || !retained[thread.RevisionID] ||
 			!thread.Context.valid(artifactID, thread.RevisionID) {
 			return corruptFeedback("invalid thread identity or context")
 		}
+		i++
 	}
 
 	s.eventOperations = make([]string, len(s.Events))
+	i = 0
 	for id, operation := range s.Operations {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if !ValidRevisionID(id) || operation.Sequence == 0 || operation.Sequence > s.Version {
 			return corruptFeedback("invalid operation identity or sequence")
 		}
@@ -171,6 +204,7 @@ func (s *feedbackSnapshot) validate(artifactID string, revisions []string) error
 			return corruptFeedback("invalid live or retired operation binding")
 		}
 		s.eventOperations[i] = id
+		i++
 	}
 
 	type progress struct {
@@ -181,6 +215,11 @@ func (s *feedbackSnapshot) validate(artifactID string, revisions []string) error
 	s.comments = make(map[string]uint64, len(s.Events))
 	deletions := make(map[string]bool)
 	for i, event := range s.Events {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		_, exists := s.Threads[event.ThreadID]
 		current := threads[event.ThreadID]
 		if !exists || event.Sequence != uint64(i+1) || event.ThreadVersion != current.version+1 ||
@@ -232,15 +271,29 @@ func (s *feedbackSnapshot) validate(artifactID string, revisions []string) error
 		current.version = event.ThreadVersion
 		threads[event.ThreadID] = current
 	}
+	i = 0
 	for id, thread := range s.Threads {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if threads[id] != (progress{thread.State, thread.Version}) || thread.Version == 0 {
 			return corruptFeedback("thread state disagrees with history")
 		}
+		i++
 	}
+	i = 0
 	for comment, sequence := range s.comments {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if s.Events[sequence-1].Deleted != deletions[comment] {
 			return corruptFeedback("unmatched comment tombstone")
 		}
+		i++
 	}
 	return nil
 }
@@ -310,6 +363,8 @@ func (r *Repository) ReadFeedback(ref FeedbackArtifact) (*FeedbackView, error) {
 }
 
 func (v *FeedbackView) Version() uint64 { return v.snapshot.Version }
+
+func (v *FeedbackView) ArtifactID() string { return v.snapshot.ArtifactID }
 
 // HasRevision reports immutable revision membership from the same locked
 // snapshot used for this feedback view.

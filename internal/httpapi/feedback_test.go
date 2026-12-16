@@ -38,6 +38,106 @@ func newFeedbackTestService(t *testing.T, origins ...string) (http.Handler, *sto
 	return NewHandler(config.Config{BearerToken: feedbackTestToken, AllowedOrigins: origins}, repository), repository
 }
 
+func TestFeedbackSourceFreeScansHonorCancellation(t *testing.T) {
+	_, repository := newFeedbackTestService(t)
+	revision, err := repository.CreateRevision(storage.NewArtifact{
+		Project: "cancel-project", Artifact: "cancel-artifact", Format: storage.FormatMarkdown,
+		Source: []byte("# cancellation fixture\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := repository.RESTFeedback().Create(revision.Project, revision.Artifact, storage.CreateFeedbackInput{
+		FeedbackWrite: storage.FeedbackWrite{
+			ArtifactID: revision.ArtifactID, RevisionID: revision.RevisionID, OperationID: fmt.Sprintf("%032x", 1),
+		},
+		Anchor: storage.FeedbackAnchor{Type: storage.FeedbackRevisionOnly}, Body: "cancel this scan",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := repository.ReadFeedbackBounded(context.Background(), storage.FeedbackArtifact{
+		Project: revision.Project, Artifact: revision.Artifact,
+	}, feedbackReadLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assertTimeout := func(err error) {
+		t.Helper()
+		var api *feedbackHTTPError
+		if !errors.As(err, &api) || api.status != http.StatusServiceUnavailable || api.code != "feedback_timeout" {
+			t.Fatalf("canceled source-free read error = %v, want HTTP 503 feedback_timeout", err)
+		}
+	}
+	query := discussionQuery{limit: discussionPageDefault, targetBytes: discussionTargetBytes}
+	page, body, err := buildDiscussionPage(ctx, view, revision.ArtifactID, query, 0, discussionScope(discussionCursorSnapshot, query.limit, query.targetBytes))
+	assertTimeout(err)
+	if len(page.Threads) != 0 || len(body) != 0 {
+		t.Fatalf("canceled discovery returned partial data: page=%+v body=%s", page, body)
+	}
+	deltaParams := deltaQuery{limit: 10, targetBytes: discussionTargetBytes}
+	delta, body, err := buildFeedbackDeltaPage(ctx, view, revision.ArtifactID, 0, view.Version(), deltaParams,
+		discussionScope(discussionCursorDelta, deltaParams.limit, deltaParams.targetBytes))
+	assertTimeout(err)
+	if len(delta.Events) != 0 || delta.NextCursor != "" || delta.CheckpointCursor != "" || len(body) != 0 {
+		t.Fatalf("canceled delta returned partial data or a cursor: page=%+v body=%s", delta, body)
+	}
+	thread, err := buildDiscussionThread(ctx, view, revision.ArtifactID, created.ThreadID)
+	assertTimeout(err)
+	if len(thread.Preview) != 0 || thread.CommentsNextCursor != "" {
+		t.Fatalf("canceled thread read returned partial data or a cursor: %+v", thread)
+	}
+	_, err = summarizeFeedbackViewContext(ctx, view, revision.ArtifactID, "")
+	assertTimeout(err)
+}
+
+func TestFeedbackSummaryRejectsBoundedReadLimitWithoutPartialResult(t *testing.T) {
+	handler, repository := newFeedbackTestService(t)
+	revision, err := repository.CreateRevision(storage.NewArtifact{
+		Project: "summary-project", Artifact: "summary-artifact", Format: storage.FormatMarkdown,
+		Source: []byte("# summary fixture\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := repository.RESTFeedback().Create(revision.Project, revision.Artifact, storage.CreateFeedbackInput{
+		FeedbackWrite: storage.FeedbackWrite{
+			ArtifactID: revision.ArtifactID, RevisionID: revision.RevisionID, OperationID: fmt.Sprintf("%032x", 1),
+		},
+		Anchor: storage.FeedbackAnchor{Type: storage.FeedbackRevisionOnly}, Body: "summary comment",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.RESTFeedback().Reply(revision.Project, revision.Artifact, storage.ReplyFeedbackInput{
+		FeedbackWrite: storage.FeedbackWrite{
+			ArtifactID: revision.ArtifactID, RevisionID: revision.RevisionID, OperationID: fmt.Sprintf("%032x", 2),
+		},
+		ThreadID: created.ThreadID, Body: "summary reply",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	originalLimits := feedbackReadLimits
+	t.Cleanup(func() { feedbackReadLimits = originalLimits })
+	limited := originalLimits
+	limited.MaxEvents = 1
+	feedbackReadLimits = limited
+	path := "/api/v1/review/projects/summary-project/artifacts/summary-artifact/summary"
+	response := performRequest(handler, http.MethodGet, path, "", "", nil)
+	assertAPIError(t, response, http.StatusServiceUnavailable, "feedback_read_unavailable")
+
+	feedbackReadLimits = originalLimits
+	response = performRequest(handler, http.MethodGet, path, "", "", nil)
+	var summary feedbackSummaryResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &summary) != nil ||
+		summary.Version != 2 || summary.ThreadCount != 1 || summary.CommentCount != 2 {
+		t.Fatalf("summary after restoring bounded limits status=%d body=%s summary=%+v", response.Code, response.Body.String(), summary)
+	}
+}
+
 type feedbackListenerProxy struct {
 	baseURL string
 	client  *http.Client

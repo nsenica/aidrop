@@ -107,6 +107,7 @@ func TestFeedbackDiscussionSnapshotAndFixedWatermarkDeltas(t *testing.T) {
 	cursor := ""
 	threadOrder := make([]string, 0, len(threadIDs))
 	var snapshotVersion uint64
+	var eventsCursor string
 	pageCount := 0
 	for {
 		path := feedbackBase + "/discussions" + query
@@ -166,6 +167,10 @@ func TestFeedbackDiscussionSnapshotAndFixedWatermarkDeltas(t *testing.T) {
 			if !page.Complete || page.Partial {
 				t.Fatalf("final snapshot page flags complete=%v partial=%v", page.Complete, page.Partial)
 			}
+			eventsCursor = page.EventsCursor
+			if eventsCursor == "" {
+				t.Fatal("complete snapshot omitted its artifact-bound delta handoff cursor")
+			}
 			break
 		}
 		if pageCount == 1 {
@@ -214,7 +219,7 @@ func TestFeedbackDiscussionSnapshotAndFixedWatermarkDeltas(t *testing.T) {
 	if versionBeforePull != snapshotVersion+3 {
 		t.Fatalf("expected three post-snapshot events, got snapshot=%d current=%d", snapshotVersion, versionBeforePull)
 	}
-	firstDeltaPath := fmt.Sprintf("%s/events?after=%d&limit=1&target_bytes=16384", feedbackBase, snapshotVersion)
+	firstDeltaPath := fmt.Sprintf("%s/events?cursor=%s&limit=1&target_bytes=16384", feedbackBase, eventsCursor)
 	status, firstDeltaBody, _ := liveSyncRequest(t, client, service.URL, http.MethodGet, firstDeltaPath, "", nil, "")
 	var firstDelta feedbackDeltaPageResponse
 	if status != http.StatusOK || json.Unmarshal(firstDeltaBody, &firstDelta) != nil || len(firstDelta.Events) != 1 ||
@@ -273,6 +278,7 @@ func TestFeedbackDiscussionSnapshotAndFixedWatermarkDeltas(t *testing.T) {
 	startService()
 	allDeltaEvents := append([]storage.FeedbackEvent(nil), firstDelta.Events...)
 	deltaCursor := firstDelta.NextCursor
+	var checkpointCursor string
 	newerObserved := false
 	for deltaCursor != "" {
 		path := fmt.Sprintf("%s/events?limit=1&target_bytes=16384&cursor=%s", feedbackBase, deltaCursor)
@@ -290,8 +296,11 @@ func TestFeedbackDiscussionSnapshotAndFixedWatermarkDeltas(t *testing.T) {
 		newerObserved = newerObserved || page.NewerEventsAvailable
 		allDeltaEvents = append(allDeltaEvents, page.Events...)
 		deltaCursor = page.NextCursor
+		if page.Complete {
+			checkpointCursor = page.CheckpointCursor
+		}
 	}
-	if !newerObserved || len(allDeltaEvents) != 3 {
+	if !newerObserved || len(allDeltaEvents) != 3 || checkpointCursor == "" {
 		t.Fatalf("fixed delta pull did not expose exactly its original window: newer=%v events=%d", newerObserved, len(allDeltaEvents))
 	}
 	committed := readSyncFeedbackView(t, repository, project, artifact)
@@ -306,7 +315,7 @@ func TestFeedbackDiscussionSnapshotAndFixedWatermarkDeltas(t *testing.T) {
 
 	// The next pull begins at the completed watermark and sees both the body-free
 	// deletion tombstone and concurrent reply, in committed order.
-	nextPath := fmt.Sprintf("%s/events?after=%d&limit=50&target_bytes=16384", feedbackBase, versionBeforePull)
+	nextPath := fmt.Sprintf("%s/events?cursor=%s&limit=50&target_bytes=16384", feedbackBase, checkpointCursor)
 	status, nextBody, _ := liveSyncRequest(t, client, service.URL, http.MethodGet, nextPath, "", nil, "")
 	var nextPage feedbackDeltaPageResponse
 	if status != http.StatusOK || json.Unmarshal(nextBody, &nextPage) != nil || !nextPage.Complete || nextPage.Watermark != committed.Version() || len(nextPage.Events) != 2 {
@@ -514,7 +523,7 @@ func TestFeedbackSynchronizationRejectsInvalidScopeAndArtifactReuse(t *testing.T
 		}
 	}
 	assertLiveSyncError(t, client, service.URL, http.MethodGet, feedbackBase+"/events?after=+1", "", nil, http.StatusBadRequest, "invalid_query")
-	assertLiveSyncError(t, client, service.URL, http.MethodGet, feedbackBase+"/events?after=999", "", nil, http.StatusBadRequest, "invalid_cursor")
+	assertLiveSyncError(t, client, service.URL, http.MethodGet, feedbackBase+"/events?after=999", "", nil, http.StatusBadRequest, "identity_cursor_required")
 
 	status, snapshotBody, _ := liveSyncRequest(t, client, service.URL, http.MethodGet, feedbackBase+"/discussions?limit=1", "", nil, "")
 	var snapshot discussionPageResponse
@@ -534,6 +543,18 @@ func TestFeedbackSynchronizationRejectsInvalidScopeAndArtifactReuse(t *testing.T
 	assertLiveSyncError(t, client, service.URL, http.MethodGet,
 		feedbackBase+"/events?limit=2&cursor="+delta.NextCursor, "", nil, http.StatusBadRequest, "invalid_cursor")
 
+	status, completeSnapshotBody, _ := liveSyncRequest(t, client, service.URL, http.MethodGet, feedbackBase+"/discussions?limit=50", "", nil, "")
+	var completeSnapshot discussionPageResponse
+	if status != http.StatusOK || json.Unmarshal(completeSnapshotBody, &completeSnapshot) != nil || !completeSnapshot.Complete || completeSnapshot.EventsCursor == "" {
+		t.Fatalf("complete snapshot handoff status=%d body=%s", status, completeSnapshotBody)
+	}
+	status, checkpointBody, _ := liveSyncRequest(t, client, service.URL, http.MethodGet,
+		feedbackBase+"/events?cursor="+completeSnapshot.EventsCursor, "", nil, "")
+	var oldCheckpoint feedbackDeltaPageResponse
+	if status != http.StatusOK || json.Unmarshal(checkpointBody, &oldCheckpoint) != nil || !oldCheckpoint.Complete || oldCheckpoint.CheckpointCursor == "" {
+		t.Fatalf("completed delta checkpoint status=%d body=%s", status, checkpointBody)
+	}
+
 	delete := performRequest(handler, http.MethodDelete,
 		"/api/v1/projects/"+project+"/artifacts/"+artifact, feedbackTestToken, "", nil)
 	if delete.Code != http.StatusNoContent {
@@ -543,10 +564,25 @@ func TestFeedbackSynchronizationRejectsInvalidScopeAndArtifactReuse(t *testing.T
 	if recreated.ArtifactID == metadata.ArtifactID {
 		t.Fatal("artifact slug reuse preserved the old artifact identity")
 	}
+	for i := 0; i < 3; i++ {
+		postLiveSyncFeedback(t, client, service.URL, feedbackBase+"/feedback", map[string]any{
+			"artifact_id": recreated.ArtifactID, "revision_id": recreated.RevisionID, "operation_id": syncTestID(980 + i),
+			"anchor": map[string]any{"type": "revision_only"}, "body": fmt.Sprintf("Replacement thread %d", i),
+		})
+	}
+	if got := feedbackVersion(t, repository, project, artifact); got <= completeSnapshot.Watermark {
+		t.Fatalf("replacement version %d did not advance beyond old checkpoint %d", got, completeSnapshot.Watermark)
+	}
 	assertLiveSyncError(t, client, service.URL, http.MethodGet,
 		feedbackBase+"/discussions?limit=1&cursor="+snapshot.NextCursor, "", nil, http.StatusConflict, "restart_required")
 	assertLiveSyncError(t, client, service.URL, http.MethodGet,
 		feedbackBase+"/events?limit=1&cursor="+delta.NextCursor, "", nil, http.StatusConflict, "restart_required")
+	assertLiveSyncError(t, client, service.URL, http.MethodGet,
+		feedbackBase+"/events?cursor="+completeSnapshot.EventsCursor, "", nil, http.StatusConflict, "restart_required")
+	assertLiveSyncError(t, client, service.URL, http.MethodGet,
+		feedbackBase+"/events?cursor="+oldCheckpoint.CheckpointCursor, "", nil, http.StatusConflict, "restart_required")
+	assertLiveSyncError(t, client, service.URL, http.MethodGet,
+		feedbackBase+"/events?after=2", "", nil, http.StatusBadRequest, "identity_cursor_required")
 }
 
 func uploadLiveSyncArtifact(t *testing.T, client *http.Client, baseURL, project, artifact, method string, source []byte) storage.Metadata {

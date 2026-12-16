@@ -513,18 +513,20 @@ The endpoint provides these tools over the same repository operations as REST:
 | `delete_artifact` | Delete one artifact |
 | `delete_project` | Delete a project after exact slug confirmation |
 | `feedback_summary` | Read source-free feedback counts for an artifact |
-| `feedback_discover` | List compact attributed discussions with bounded previews and snapshot continuation |
+| `feedback_discover` | List compact attributed discussions with bounded previews, snapshot continuation and a completed-snapshot delta handoff cursor |
 | `feedback_get_thread` | Read one compact, source-free discussion record |
-| `feedback_deltas` | Pull attributed body-free events through a fixed watermark |
+| `feedback_deltas` | Pull attributed body-free events through a fixed watermark and return an artifact-bound checkpoint after completion |
 | `feedback_create` | Create public feedback through the authenticated management MCP channel |
 | `feedback_reply` | Reply to public feedback through the authenticated management MCP channel |
 | `feedback_moderate` | Resolve, reopen or delete a comment using the existing management authorization |
 
 Feedback MCP results use the same storage and validation as REST, and their
-input schemas reject unknown fields. The bearer authorizes the MCP transport;
-it does not verify the declared author identity. See the
+input schemas reject unknown fields. Completed discovery results include an
+artifact-bound cursor for the initial delta pull; completed delta pulls include
+the checkpoint for the next pull. The bearer authorizes the MCP transport; it
+does not verify the declared author identity. See the
 [feedback API guide](FEEDBACK_API.md) for the discovery/delta contract,
-continuation rules, input limits and error handling.
+bounded-read limits, continuation rules and error handling.
 
 Projects are created implicitly: publishing the first artifact for a project
 slug creates the project. Publish another artifact with the same project slug

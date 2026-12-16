@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -15,7 +16,7 @@ import (
 )
 
 const (
-	discussionSchemaVersion = 1
+	discussionSchemaVersion = 2
 	discussionPageDefault   = 10
 	discussionPageMax       = 50
 	discussionPreviewMax    = 2
@@ -26,8 +27,9 @@ const (
 )
 
 const (
-	discussionCursorSnapshot byte = 1
-	discussionCursorDelta    byte = 2
+	discussionCursorSnapshot   byte = 1
+	discussionCursorDelta      byte = 2
+	discussionCursorCheckpoint byte = 3
 )
 
 type discussionQuery struct {
@@ -84,6 +86,7 @@ type discussionPageResponse struct {
 	Complete        bool                       `json:"complete"`
 	Partial         bool                       `json:"partial"`
 	NextCursor      string                     `json:"next_cursor,omitempty"`
+	EventsCursor    string                     `json:"events_cursor,omitempty"`
 }
 
 type feedbackDeltaPageResponse struct {
@@ -99,6 +102,7 @@ type feedbackDeltaPageResponse struct {
 	Partial              bool                    `json:"partial"`
 	NewerEventsAvailable bool                    `json:"newer_events_available"`
 	NextCursor           string                  `json:"next_cursor,omitempty"`
+	CheckpointCursor     string                  `json:"checkpoint_cursor,omitempty"`
 }
 
 type discussionThreadBuilder struct {
@@ -108,7 +112,41 @@ type discussionThreadBuilder struct {
 	replyCount     int
 	recentActivity storage.FeedbackEvent
 	preview        []feedbackCommentPreview
-	lastPreviewSeq uint64
+}
+
+func feedbackReadContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return feedbackError(http.StatusServiceUnavailable, "feedback_timeout", "bounded feedback work expired before a complete result was available")
+	}
+	return nil
+}
+
+func setCommentsContinuation(item *discussionThreadResponse, artifactID string, snapshotVersion uint64) error {
+	lastSequence := uint64(0)
+	if len(item.Preview) > 0 {
+		lastSequence = item.Preview[len(item.Preview)-1].Sequence
+	}
+	cursor, err := encodeFeedbackCursor(feedbackCursor{
+		View: "comments", ArtifactID: artifactID, RevisionID: item.Thread.RevisionID,
+		ThreadID: item.Thread.ID, Limit: feedbackPageDefault, SnapshotVersion: snapshotVersion, LastSequence: lastSequence,
+	})
+	if err != nil {
+		return err
+	}
+	item.CommentsNextCursor = cursor
+	return nil
+}
+
+func trimDiscussionPreview(item *discussionThreadResponse, artifactID string, snapshotVersion uint64) (bool, error) {
+	if len(item.Preview) == 0 {
+		return false, nil
+	}
+	item.Preview = item.Preview[:len(item.Preview)-1]
+	item.PreviewTruncated = true
+	if err := setCommentsContinuation(item, artifactID, snapshotVersion); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func parseDiscussionQuery(r *http.Request) (discussionQuery, error) {
@@ -176,6 +214,9 @@ func parseDeltaQuery(r *http.Request) (deltaQuery, error) {
 	}
 	if query.cursor != "" && query.afterSet {
 		return deltaQuery{}, feedbackError(http.StatusBadRequest, "invalid_query", "after is only accepted on the first delta page; the cursor carries continuation")
+	}
+	if query.afterSet && query.after != 0 {
+		return deltaQuery{}, feedbackError(http.StatusBadRequest, "identity_cursor_required", "nonzero checkpoints require an artifact-bound cursor from a completed snapshot or delta pull")
 	}
 	return query, nil
 }
@@ -247,11 +288,26 @@ func discussionScope(kind byte, limit, targetBytes int) [16]byte {
 	return scope
 }
 
+func discussionCheckpointScope() [16]byte {
+	digest := sha256.Sum256([]byte(fmt.Sprintf("aidrop-feedback-cursor|schema=%d|kind=checkpoint", discussionSchemaVersion)))
+	var scope [16]byte
+	copy(scope[:], digest[:len(scope)])
+	return scope
+}
+
+func encodeDiscussionCheckpoint(artifactID string, sequence uint64) (string, error) {
+	return encodeDiscussionCursor(discussionCursor{
+		kind: discussionCursorCheckpoint, artifactID: artifactID, scope: discussionCheckpointScope(),
+		lastSequence: sequence,
+	})
+}
+
 func encodeDiscussionCursor(cursor discussionCursor) (string, error) {
 	if !storage.ValidRevisionID(cursor.artifactID) ||
-		(cursor.kind != discussionCursorSnapshot && cursor.kind != discussionCursorDelta) ||
+		(cursor.kind != discussionCursorSnapshot && cursor.kind != discussionCursorDelta && cursor.kind != discussionCursorCheckpoint) ||
 		(cursor.kind == discussionCursorSnapshot && (cursor.snapshotVersion == 0 || cursor.watermark != 0 || cursor.lastSequence == 0 || cursor.lastSequence > cursor.snapshotVersion)) ||
-		(cursor.kind == discussionCursorDelta && (cursor.snapshotVersion != 0 || cursor.watermark == 0 || cursor.lastSequence == 0 || cursor.lastSequence > cursor.watermark)) {
+		(cursor.kind == discussionCursorDelta && (cursor.snapshotVersion != 0 || cursor.watermark == 0 || cursor.lastSequence == 0 || cursor.lastSequence > cursor.watermark)) ||
+		(cursor.kind == discussionCursorCheckpoint && (cursor.snapshotVersion != 0 || cursor.watermark != 0)) {
 		return "", feedbackError(http.StatusInternalServerError, "invalid_feedback_cursor", "synchronization cursor fields are invalid")
 	}
 	body := make([]byte, discussionCursorSize)
@@ -279,7 +335,7 @@ func decodeDiscussionCursor(value string) (*discussionCursor, error) {
 	}
 	body, err := base64.RawURLEncoding.Strict().DecodeString(value)
 	if err != nil || base64.RawURLEncoding.EncodeToString(body) != value || len(body) != discussionCursorSize ||
-		body[0] != discussionSchemaVersion || (body[1] != discussionCursorSnapshot && body[1] != discussionCursorDelta) {
+		body[0] != discussionSchemaVersion || (body[1] != discussionCursorSnapshot && body[1] != discussionCursorDelta && body[1] != discussionCursorCheckpoint) {
 		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "synchronization cursor is malformed or has an unsupported schema")
 	}
 	cursor := &discussionCursor{
@@ -290,7 +346,8 @@ func decodeDiscussionCursor(value string) (*discussionCursor, error) {
 	}
 	copy(cursor.scope[:], body[18:34])
 	if (cursor.kind == discussionCursorSnapshot && (cursor.snapshotVersion == 0 || cursor.watermark != 0 || cursor.lastSequence == 0 || cursor.lastSequence > cursor.snapshotVersion)) ||
-		(cursor.kind == discussionCursorDelta && (cursor.snapshotVersion != 0 || cursor.watermark == 0 || cursor.lastSequence == 0 || cursor.lastSequence > cursor.watermark)) {
+		(cursor.kind == discussionCursorDelta && (cursor.snapshotVersion != 0 || cursor.watermark == 0 || cursor.lastSequence == 0 || cursor.lastSequence > cursor.watermark)) ||
+		(cursor.kind == discussionCursorCheckpoint && (cursor.snapshotVersion != 0 || cursor.watermark != 0)) {
 		return nil, feedbackError(http.StatusBadRequest, "invalid_cursor", "synchronization cursor fields do not match the published schema")
 	}
 	return cursor, nil
@@ -317,7 +374,9 @@ func (s *server) feedbackDiscussions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
-		state, err := s.loadFeedbackReadState(project, artifact)
+		readCtx, cancel := feedbackRequestReadContext(r)
+		defer cancel()
+		state, err := s.loadBoundedFeedbackReadState(readCtx, project, artifact)
 		if err != nil {
 			return feedbackReadOutput{}, err
 		}
@@ -336,7 +395,7 @@ func (s *server) feedbackDiscussions(w http.ResponseWriter, r *http.Request) {
 			}
 			after = cursor.lastSequence
 		}
-		_, body, err := buildDiscussionPage(state.view, state.identity.ArtifactID, query, after, scope)
+		_, body, err := buildDiscussionPage(readCtx, state.view, state.identity.ArtifactID, query, after, scope)
 		if err != nil {
 			return feedbackReadOutput{}, err
 		}
@@ -353,7 +412,7 @@ func (s *server) feedbackDiscussions(w http.ResponseWriter, r *http.Request) {
 	writeFeedbackReadOutput(w, output)
 }
 
-func buildDiscussionPage(view *storage.FeedbackView, artifactID string, query discussionQuery, after uint64, scope [16]byte) (discussionPageResponse, []byte, error) {
+func buildDiscussionPage(ctx context.Context, view *storage.FeedbackView, artifactID string, query discussionQuery, after uint64, scope [16]byte) (discussionPageResponse, []byte, error) {
 	page := discussionPageResponse{
 		SchemaVersion: discussionSchemaVersion, ArtifactID: artifactID,
 		SnapshotVersion: view.Version(), Watermark: view.Version(), TargetBytes: query.targetBytes,
@@ -369,6 +428,11 @@ func buildDiscussionPage(view *storage.FeedbackView, artifactID string, query di
 	// the already validated committed event snapshot. Response memory is bounded
 	// by the page limit and two preview comments per selected thread.
 	for sequence := uint64(1); sequence <= view.Version(); sequence++ {
+		if sequence&255 == 1 {
+			if err := feedbackReadContextError(ctx); err != nil {
+				return discussionPageResponse{}, nil, err
+			}
+		}
 		event, ok := view.Event(sequence)
 		if !ok {
 			continue
@@ -424,7 +488,6 @@ func buildDiscussionPage(view *storage.FeedbackView, artifactID string, query di
 			ThreadID: event.ThreadID, CommentID: event.CommentID, RevisionID: event.RevisionID,
 			Sequence: event.Sequence, Body: *comment.Body, Attribution: event.FeedbackAttribution,
 		})
-		builder.lastPreviewSeq = event.Sequence
 	}
 
 	for _, threadID := range order {
@@ -436,29 +499,28 @@ func buildDiscussionPage(view *storage.FeedbackView, artifactID string, query di
 			PreviewTruncated: builder.commentCount > len(builder.preview),
 		}
 		if item.PreviewTruncated {
-			cursor, err := encodeFeedbackCursor(feedbackCursor{
-				View: "comments", ArtifactID: artifactID, RevisionID: builder.thread.RevisionID,
-				ThreadID: threadID, Limit: feedbackPageDefault, SnapshotVersion: view.Version(), LastSequence: builder.lastPreviewSeq,
-			})
-			if err != nil {
+			if err := setCommentsContinuation(&item, artifactID, view.Version()); err != nil {
 				return discussionPageResponse{}, nil, err
 			}
-			item.CommentsNextCursor = cursor
 		}
 		page.Threads = append(page.Threads, item)
 	}
 
-	page, body, err := fitDiscussionPage(page, sequences, more, query.targetBytes, scope)
+	page, body, err := fitDiscussionPage(ctx, page, sequences, more, query.targetBytes, scope)
 	if err != nil {
 		return discussionPageResponse{}, nil, err
 	}
 	return page, body, nil
 }
 
-func fitDiscussionPage(page discussionPageResponse, sequences []uint64, more bool, targetBytes int, scope [16]byte) (discussionPageResponse, []byte, error) {
+func fitDiscussionPage(ctx context.Context, page discussionPageResponse, sequences []uint64, more bool, targetBytes int, scope [16]byte) (discussionPageResponse, []byte, error) {
 	for {
+		if err := feedbackReadContextError(ctx); err != nil {
+			return discussionPageResponse{}, nil, err
+		}
 		hasMore := more
 		page.NextCursor = ""
+		page.EventsCursor = ""
 		if hasMore && len(page.Threads) > 0 {
 			cursor, err := encodeDiscussionCursor(discussionCursor{
 				kind: discussionCursorSnapshot, artifactID: page.ArtifactID, scope: scope,
@@ -470,17 +532,38 @@ func fitDiscussionPage(page discussionPageResponse, sequences []uint64, more boo
 			page.NextCursor = cursor
 		} else if hasMore {
 			return discussionPageResponse{}, nil, feedbackError(http.StatusRequestEntityTooLarge, "feedback_page_item_too_large", "no complete discussion item fits the hard page limit")
+		} else {
+			cursor, err := encodeDiscussionCheckpoint(page.ArtifactID, page.SnapshotVersion)
+			if err != nil {
+				return discussionPageResponse{}, nil, err
+			}
+			page.EventsCursor = cursor
 		}
 		page.Partial, page.Complete = page.NextCursor != "", page.NextCursor == ""
 		body, err := json.Marshal(page)
 		if err != nil {
 			return discussionPageResponse{}, nil, err
 		}
-		if len(body) <= discussionPageHardLimit && (len(body) <= targetBytes || len(page.Threads) <= 1) {
+		if len(body) > discussionPageHardLimit {
+			trimmed := false
+			for i := len(page.Threads) - 1; i >= 0; i-- {
+				if len(page.Threads[i].Preview) == 0 {
+					continue
+				}
+				trimmed, err = trimDiscussionPreview(&page.Threads[i], page.ArtifactID, page.SnapshotVersion)
+				if err != nil {
+					return discussionPageResponse{}, nil, err
+				}
+				break
+			}
+			if trimmed {
+				continue
+			}
+			if len(page.Threads) <= 1 {
+				return discussionPageResponse{}, nil, feedbackError(http.StatusRequestEntityTooLarge, "feedback_page_item_too_large", "one discussion record without previews exceeds the 16 KiB hard page limit")
+			}
+		} else if len(body) <= targetBytes || len(page.Threads) <= 1 {
 			return page, body, nil
-		}
-		if len(body) > discussionPageHardLimit && len(page.Threads) <= 1 {
-			return discussionPageResponse{}, nil, feedbackError(http.StatusRequestEntityTooLarge, "feedback_page_item_too_large", "one whole discussion item exceeds the 16 KiB hard page limit")
 		}
 		page.Threads = page.Threads[:len(page.Threads)-1]
 		sequences = sequences[:len(sequences)-1]
@@ -509,28 +592,47 @@ func (s *server) feedbackDeltas(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
-		state, err := s.loadFeedbackReadState(project, artifact)
+		readCtx, cancel := feedbackRequestReadContext(r)
+		defer cancel()
+		state, err := s.loadBoundedFeedbackReadState(readCtx, project, artifact)
 		if err != nil {
 			return feedbackReadOutput{}, err
 		}
 		scope := discussionScope(discussionCursorDelta, query.limit, query.targetBytes)
 		after, watermark := query.after, state.view.Version()
 		if cursor != nil {
-			if cursor.kind != discussionCursorDelta || cursor.scope != scope {
+			if cursor.kind == discussionCursorCheckpoint {
+				if cursor.scope != discussionCheckpointScope() {
+					return feedbackReadOutput{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "checkpoint cursor belongs to a different schema or endpoint")
+				}
+				if cursor.artifactID != state.identity.ArtifactID || cursor.lastSequence > state.view.Version() {
+					return feedbackReadOutput{}, feedbackError(http.StatusConflict, "restart_required", "the artifact identity or committed sequence no longer reaches this checkpoint")
+				}
+				if cursor.lastSequence > 0 {
+					if _, ok := state.view.Event(cursor.lastSequence); !ok {
+						return feedbackReadOutput{}, feedbackError(http.StatusConflict, "restart_required", "the committed event sequence no longer reaches this checkpoint")
+					}
+				}
+				after, watermark = cursor.lastSequence, state.view.Version()
+			} else if cursor.kind == discussionCursorDelta {
+				if cursor.scope != scope {
+					return feedbackReadOutput{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor belongs to a different endpoint, schema or query")
+				}
+				if cursor.artifactID != state.identity.ArtifactID || cursor.watermark > state.view.Version() || cursor.lastSequence > state.view.Version() {
+					return feedbackReadOutput{}, feedbackError(http.StatusConflict, "restart_required", "the artifact identity or committed sequence no longer reaches this delta cursor")
+				}
+				if _, ok := state.view.Event(cursor.lastSequence); !ok {
+					return feedbackReadOutput{}, feedbackError(http.StatusConflict, "restart_required", "the committed event sequence no longer reaches this delta cursor")
+				}
+				after, watermark = cursor.lastSequence, cursor.watermark
+			} else {
 				return feedbackReadOutput{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor belongs to a different endpoint, schema or query")
 			}
-			if cursor.artifactID != state.identity.ArtifactID || cursor.watermark > state.view.Version() || cursor.lastSequence > state.view.Version() {
-				return feedbackReadOutput{}, feedbackError(http.StatusConflict, "restart_required", "the artifact identity or committed sequence no longer reaches this delta cursor")
-			}
-			if _, ok := state.view.Event(cursor.lastSequence); !ok {
-				return feedbackReadOutput{}, feedbackError(http.StatusConflict, "restart_required", "the committed event sequence no longer reaches this delta cursor")
-			}
-			after, watermark = cursor.lastSequence, cursor.watermark
 		}
 		if after > state.view.Version() || after > watermark {
 			return feedbackReadOutput{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "after sequence exceeds the committed watermark")
 		}
-		_, body, err := buildFeedbackDeltaPage(state.view, state.identity.ArtifactID, after, watermark, query, scope)
+		_, body, err := buildFeedbackDeltaPage(readCtx, state.view, state.identity.ArtifactID, after, watermark, query, scope)
 		if err != nil {
 			return feedbackReadOutput{}, err
 		}
@@ -547,7 +649,7 @@ func (s *server) feedbackDeltas(w http.ResponseWriter, r *http.Request) {
 	writeFeedbackReadOutput(w, output)
 }
 
-func buildFeedbackDeltaPage(view *storage.FeedbackView, artifactID string, after, watermark uint64, query deltaQuery, scope [16]byte) (feedbackDeltaPageResponse, []byte, error) {
+func buildFeedbackDeltaPage(ctx context.Context, view *storage.FeedbackView, artifactID string, after, watermark uint64, query deltaQuery, scope [16]byte) (feedbackDeltaPageResponse, []byte, error) {
 	page := feedbackDeltaPageResponse{
 		SchemaVersion: discussionSchemaVersion, ArtifactID: artifactID,
 		AfterSequence: after, Watermark: watermark, CurrentVersion: view.Version(),
@@ -556,6 +658,11 @@ func buildFeedbackDeltaPage(view *storage.FeedbackView, artifactID string, after
 		NewerEventsAvailable: view.Version() > watermark,
 	}
 	for sequence := after + 1; sequence <= watermark; sequence++ {
+		if sequence&255 == 1 {
+			if err := feedbackReadContextError(ctx); err != nil {
+				return feedbackDeltaPageResponse{}, nil, err
+			}
+		}
 		event, ok := view.Event(sequence)
 		if !ok {
 			return feedbackDeltaPageResponse{}, nil, feedbackError(http.StatusConflict, "restart_required", "the committed event sequence has a gap; restart discovery")
@@ -581,6 +688,12 @@ func buildFeedbackDeltaPage(view *storage.FeedbackView, artifactID string, after
 				return feedbackDeltaPageResponse{}, nil, err
 			}
 			candidatePage.NextCursor = cursor
+		} else {
+			cursor, err := encodeDiscussionCheckpoint(artifactID, watermark)
+			if err != nil {
+				return feedbackDeltaPageResponse{}, nil, err
+			}
+			candidatePage.CheckpointCursor = cursor
 		}
 		body, err := json.Marshal(candidatePage)
 		if err != nil {
@@ -626,6 +739,12 @@ func buildFeedbackDeltaPage(view *storage.FeedbackView, artifactID string, after
 			return feedbackDeltaPageResponse{}, nil, err
 		}
 		page.NextCursor = cursor
+	} else {
+		cursor, err := encodeDiscussionCheckpoint(artifactID, watermark)
+		if err != nil {
+			return feedbackDeltaPageResponse{}, nil, err
+		}
+		page.CheckpointCursor = cursor
 	}
 	return marshalDeltaPage(page)
 }

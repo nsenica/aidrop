@@ -142,31 +142,52 @@ surviving comment/reply counts, most recent attributed event, and at most two
 surviving attributed comment previews. It never includes artifact source or
 generated source-contribution spans. `preview_truncated` and
 `comments_next_cursor` point to the existing comments route when more comments
-remain. The response includes exact summary counts for the snapshot version,
-and `complete`/`partial` plus `next_cursor` for thread pagination. A feedback
-mutation between pages returns `409 restart_required`; restart at page one.
+remain. When serialized previews would make a record exceed the 16 KiB hard
+limit, the response omits whole preview comments in order, preserves the thread
+and its attribution, and resumes the comments route after the last preview
+actually delivered. If no preview fits, the comments cursor starts before the
+first comment. The response includes exact summary counts for the snapshot
+version, and `complete`/`partial` plus `next_cursor` for thread pagination. A
+complete snapshot also returns `events_cursor`, bound to its artifact identity
+and exact watermark. A feedback mutation between pages returns
+`409 restart_required`; restart at page one.
 
 Discussion pages target the requested serialized JSON size and never exceed
 16,384 bytes. A single whole record may exceed the target but still must fit the
 hard limit; records and UTF-8 comment bodies are never split. `GET R/events`
-accepts `after` (a canonical non-negative sequence, default 0), `limit` (1–50,
-default 50), `target_bytes` and `cursor`. The first page fixes the event
-watermark. Later pages keep it even if writers append events, and report
-`newer_events_available` so the next pull can start at the completed watermark.
-Only checkpoint `last_sequence` returned with delivered events. Delta events
-are sequence ordered, attributed and body-free. A create/reply omits the
-mutable `deleted` flag; a later body-free `delete_comment` event carries the
-deletion so a fixed-watermark page cannot change after a concurrent delete.
+accepts `after=0` for an initial pull, or an artifact-bound `cursor` from a
+completed snapshot/delta pull, plus `limit` (1–50, default 50) and
+`target_bytes`. Nonzero raw `after` values return `400
+identity_cursor_required`. The first page fixes the event watermark. Later
+pages keep it even if writers append events, and report
+`newer_events_available`. Partial pages return `next_cursor`; a complete page
+returns `checkpoint_cursor` for the next pull. Do not checkpoint past the last
+delivered event. Delta events are sequence ordered, attributed and body-free. A
+create/reply omits the mutable `deleted` flag; a later body-free
+`delete_comment` event carries the deletion so a fixed-watermark page cannot
+change after a concurrent delete.
 
-Synchronization cursors use schema version 1 and encode a 58-byte tuple as 78
+Synchronization cursors use schema version 2 and encode a 58-byte tuple as 78
 unpadded base64url characters (maximum accepted input: 128 characters). They
-bind the artifact identity, endpoint/query settings and snapshot version or
-fixed delta watermark, plus the last delivered item. They have no clock expiry:
-discovery cursors require an unchanged snapshot, and delta cursors remain valid
-while the artifact identity and event sequence through the watermark remain
-available. Malformed or wrong-scope cursors return `400 invalid_cursor`; a
-changed snapshot, recreated artifact slug or missing committed sequence returns
-`409 restart_required`.
+bind artifact identity and schema. Snapshot-page and fixed-watermark cursors
+also bind endpoint/query settings and their fixed snapshot or watermark.
+Complete-snapshot `events_cursor` and complete-pull `checkpoint_cursor` bind the
+artifact and exact delivered sequence; they may use new page settings on the
+next pull. Cursors have no clock expiry. Snapshot page cursors require an
+unchanged snapshot; delta/checkpoint cursors require the same artifact identity
+and retained event sequence. Malformed or wrong-scope cursors return `400
+invalid_cursor`; a changed snapshot, recreated artifact slug or missing
+committed sequence returns `409 restart_required`.
+
+New source-free summary/discovery/thread/delta reads reject work before
+decoding when the selected revision head/index file exceeds 1 MiB or the
+feedback snapshot exceeds 8 MiB. They also cap retained revisions at 16,384
+and feedback threads/events at 20,000 each. Cancellation is checked during
+snapshot validation and history scans. Exceeding a cap returns `503
+feedback_read_unavailable`; expiration returns `503 feedback_timeout`. These
+responses are unavailable rather than partial: no summary is presented as
+complete and no cursor advances. These read bounds do not cap stored feedback
+or change write behavior.
 
 The MCP feedback tools are visible through authenticated `tools/list`. Their
 schemas reject unknown fields; all return one structured payload, with a short
@@ -211,7 +232,7 @@ not cap accumulated feedback or disk use.
 | Status and code | Meaning |
 | --- | --- |
 | `400 invalid_feedback`, `invalid_feedback_path`, `invalid_slug` | Request fields, typed anchor or path are invalid. |
-| `400 invalid_query`, `invalid_cursor` | Query is unsupported/malformed or cursor is malformed, bound to another scope, or not at a valid delivered sequence. |
+| `400 invalid_query`, `invalid_cursor`, `identity_cursor_required` | Query is unsupported/malformed, cursor is malformed/wrong-scope/not at a valid delivered sequence, or a nonzero delta checkpoint lacks artifact identity. |
 | `400 invalid_body` | Request body could not be read before the response deadline. |
 | `401 unauthorized` | Management moderation needs the existing bearer. |
 | `403 invalid_origin`, `invalid_preflight` | Origin or requested CORS method/header is not allowed. |
@@ -224,7 +245,7 @@ not cap accumulated feedback or disk use.
 | `429 feedback_overloaded` | Process-wide capacity is full; wait `Retry-After`. |
 | `500 internal_error` | Unexpected feedback operation failure. |
 | `503 feedback_timeout`, `feedback_outcome_uncertain` | Response budget expired; preserve the operation ID and retry only as described above. |
-| `503 feedback_storage_unavailable`, `feedback_validation_busy`, `feedback_validation_unavailable` | Storage or retained-source validation cannot currently complete; retained metadata above the AID-26.15 adapter limits is explicitly unavailable. |
+| `503 feedback_storage_unavailable`, `feedback_read_unavailable`, `feedback_validation_busy`, `feedback_validation_unavailable` | Storage, bounded source-free feedback read, or retained-source validation cannot currently complete. |
 
 ## Operations and monitoring
 

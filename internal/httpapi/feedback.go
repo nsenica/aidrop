@@ -26,21 +26,34 @@ import (
 )
 
 const (
-	feedbackRawBodyLimit = 8 << 10
-	feedbackAnchorLimit  = 2 << 10
-	feedbackQueryLimit   = 1 << 10
-	feedbackCursorLimit  = 256
-	feedbackPageLimit    = 64 << 10
-	feedbackPageDefault  = 50
-	feedbackPageMax      = 100
-	feedbackActiveLimit  = 4
-	feedbackQueueLimit   = 8
-	feedbackQueueWait    = 2 * time.Second
-	feedbackRetryAfter   = "2"
-	feedbackCursorV2Size = 68
+	feedbackRawBodyLimit      = 8 << 10
+	feedbackAnchorLimit       = 2 << 10
+	feedbackQueryLimit        = 1 << 10
+	feedbackCursorLimit       = 256
+	feedbackPageLimit         = 64 << 10
+	feedbackPageDefault       = 50
+	feedbackPageMax           = 100
+	feedbackActiveLimit       = 4
+	feedbackQueueLimit        = 8
+	feedbackQueueWait         = 2 * time.Second
+	feedbackRetryAfter        = "2"
+	feedbackCursorV2Size      = 68
+	feedbackReadMetadataLimit = 1 << 20
+	feedbackReadSnapshotLimit = 8 << 20
+	feedbackReadRevisionLimit = 16384
+	feedbackReadThreadLimit   = 20000
+	feedbackReadEventLimit    = 20000
 )
 
 var feedbackBudget = 5 * time.Second
+
+var feedbackReadLimits = storage.FeedbackReadLimits{
+	MaxMetadataBytes: feedbackReadMetadataLimit,
+	MaxSnapshotBytes: feedbackReadSnapshotLimit,
+	MaxRevisions:     feedbackReadRevisionLimit,
+	MaxThreads:       feedbackReadThreadLimit,
+	MaxEvents:        feedbackReadEventLimit,
+}
 
 const (
 	feedbackRESTBase       = "/api/v1/review/projects/{project}/artifacts/{artifact}"
@@ -358,6 +371,13 @@ func runFeedbackWork[T any](w http.ResponseWriter, r *http.Request, operationID 
 		writeFeedbackTimeout(w, operationID, write, state == feedbackWorkRunning)
 		return zero, nil, false
 	}
+}
+
+func feedbackRequestReadContext(r *http.Request) (context.Context, context.CancelFunc) {
+	if request, ok := feedbackState(r); ok {
+		return context.WithDeadline(r.Context(), request.deadline)
+	}
+	return context.WithTimeout(r.Context(), feedbackBudget)
 }
 
 func writeFeedbackTimeout(w http.ResponseWriter, operationID string, write, storageStarted bool) {
@@ -981,18 +1001,18 @@ func (s *server) feedbackSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	output, err, completed := runFeedbackWork(w, r, "", false, func() (feedbackReadOutput, error) {
-		state, err := s.loadFeedbackReadState(project, artifact)
+		readCtx, cancel := feedbackRequestReadContext(r)
+		defer cancel()
+		state, err := s.loadBoundedFeedbackReadState(readCtx, project, artifact)
 		if err != nil {
 			return feedbackReadOutput{}, err
 		}
 		if query.revisionID != "" && !state.view.HasRevision(query.revisionID) {
 			return feedbackReadOutput{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "retained revision is unavailable")
 		}
-		stats := collectFeedbackStats(state.view, query.revisionID)
-		response := feedbackSummaryResponse{
-			ArtifactID: state.identity.ArtifactID, RevisionID: query.revisionID,
-			Version: state.view.Version(), ThreadCount: stats.threads,
-			OpenThreadCount: stats.open, ResolvedThreadCount: stats.resolved, CommentCount: stats.comments,
+		response, err := summarizeFeedbackViewContext(readCtx, state.view, state.identity.ArtifactID, query.revisionID)
+		if err != nil {
+			return feedbackReadOutput{}, err
 		}
 		body, err := json.Marshal(response)
 		if err != nil {
@@ -1289,11 +1309,38 @@ func (s *server) loadFeedbackReadState(project, artifact string) (feedbackReadSt
 	return feedbackReadState{identity: identity, view: view}, nil
 }
 
+func (s *server) loadBoundedFeedbackReadState(ctx context.Context, project, artifact string) (feedbackReadState, error) {
+	view, err := s.repository.ReadFeedbackBounded(ctx, storage.FeedbackArtifact{Project: project, Artifact: artifact}, feedbackReadLimits)
+	if errors.Is(err, storage.ErrFeedbackReadLimit) {
+		return feedbackReadState{}, feedbackError(http.StatusServiceUnavailable, "feedback_read_unavailable", "retained feedback exceeds the bounded read limits; no partial result or cursor was returned")
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return feedbackReadState{}, feedbackError(http.StatusServiceUnavailable, "feedback_timeout", "bounded feedback read expired before a complete result was available")
+	}
+	if err != nil {
+		return feedbackReadState{}, err
+	}
+	return feedbackReadState{
+		identity: storage.LatestIdentity{ArtifactID: view.ArtifactID()},
+		view:     view,
+	}, nil
+}
+
 func collectFeedbackStats(view *storage.FeedbackView, revisionFilter string) feedbackStats {
+	stats, _ := collectFeedbackStatsWithContext(context.Background(), view, revisionFilter)
+	return stats
+}
+
+func collectFeedbackStatsWithContext(ctx context.Context, view *storage.FeedbackView, revisionFilter string) (feedbackStats, error) {
 	stats := feedbackStats{
 		commentsByThread: make(map[string]int), createdBy: make(map[string]storage.FeedbackAttribution),
 	}
 	for sequence := uint64(1); sequence <= view.Version(); sequence++ {
+		if sequence&255 == 1 {
+			if err := ctx.Err(); err != nil {
+				return feedbackStats{}, err
+			}
+		}
 		event, ok := view.Event(sequence)
 		if !ok {
 			continue
@@ -1317,7 +1364,7 @@ func collectFeedbackStats(view *storage.FeedbackView, revisionFilter string) fee
 			stats.commentsByThread[event.ThreadID]++
 		}
 	}
-	return stats
+	return stats, nil
 }
 
 func publicFeedbackContext(value storage.FeedbackContext) storage.FeedbackContext {
@@ -1552,7 +1599,7 @@ func validFeedbackCursor(cursor feedbackCursor) bool {
 		(cursor.ThreadID == "" || storage.ValidRevisionID(cursor.ThreadID)) &&
 		(cursor.View == "threads" || cursor.View == "comments" || cursor.View == "events") &&
 		cursor.Limit >= 1 && cursor.Limit <= feedbackPageMax && cursor.SnapshotVersion > 0 &&
-		cursor.LastSequence > 0 && cursor.LastSequence <= cursor.SnapshotVersion
+		(cursor.LastSequence > 0 || cursor.View == "comments") && cursor.LastSequence <= cursor.SnapshotVersion
 }
 
 func validateStrictJSONObject(body []byte) error {
@@ -1768,12 +1815,17 @@ func buildFeedbackSchema() map[string]any {
 			"sync_page_target_bytes_default":          discussionTargetBytes,
 			"sync_page_hard_bytes":                    discussionPageHardLimit,
 			"sync_cursor_unpadded_base64url_chars":    discussionCursorMax,
+			"sync_metadata_bytes_max":                 feedbackReadMetadataLimit,
+			"sync_snapshot_bytes_max":                 feedbackReadSnapshotLimit,
+			"sync_retained_revisions_max":             feedbackReadRevisionLimit,
+			"sync_threads_max":                        feedbackReadThreadLimit,
+			"sync_events_max":                         feedbackReadEventLimit,
 		},
 		"queries": map[string]any{
 			"summary":     map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
 			"threads":     map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
 			"discussions": map[string]any{"type": "object", "allowed": []string{"limit", "target_bytes", "cursor"}, "properties": map[string]any{"limit": queryDiscussionLimit, "target_bytes": queryTargetBytes, "cursor": syncCursor}, "additionalProperties": false},
-			"deltas":      map[string]any{"type": "object", "allowed": []string{"after", "limit", "target_bytes", "cursor"}, "properties": map[string]any{"after": map[string]any{"type": "string", "pattern": "^(?:0|[1-9][0-9]*)$", "description": "last delivered event sequence; cursor is mutually exclusive"}, "limit": queryDeltaLimit, "target_bytes": queryTargetBytes, "cursor": syncCursor}, "additionalProperties": false},
+			"deltas":      map[string]any{"type": "object", "allowed": []string{"after", "limit", "target_bytes", "cursor"}, "properties": map[string]any{"after": map[string]any{"type": "string", "pattern": "^0$", "description": "only 0 is accepted without an artifact-bound checkpoint cursor"}, "limit": queryDeltaLimit, "target_bytes": queryTargetBytes, "cursor": syncCursor}, "additionalProperties": false},
 			"thread":      map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
 			"comments":    map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
 			"events":      map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
@@ -1809,18 +1861,19 @@ func buildFeedbackSchema() map[string]any {
 			"order":   "ascending create/comment/event sequence; a mutation or recreated artifact makes a cursor stale",
 		},
 		"synchronization_cursor": map[string]any{
-			"encoding": "v1 fixed 58-byte tuple encoded as 78 unpadded base64url characters",
-			"layout":   []string{"byte 0: cursor/schema version 1; byte 1: snapshot or delta kind", "bytes 2–17: artifact identity", "bytes 18–33: endpoint and query scope digest", "bytes 34–41: snapshot version for discovery (zero for deltas)", "bytes 42–49: fixed event watermark for deltas (zero for snapshots)", "bytes 50–57: last delivered thread-creation or event sequence"},
-			"binding":  []string{"cursor/schema version", "artifact identity", "endpoint and normalized query", "fixed snapshot version or delta watermark", "last delivered item"},
-			"expiry":   "no time expiry; discovery cursors require an unchanged snapshot; delta cursors remain valid while the artifact identity and event sequence through the watermark are retained",
-			"restart":  "409 restart_required for a changed discovery snapshot or an artifact/history identity that no longer reaches a delta watermark",
+			"encoding": "v2 fixed 58-byte tuple encoded as 78 unpadded base64url characters",
+			"layout":   []string{"byte 0: cursor/schema version 2; byte 1: snapshot page, fixed-watermark delta page, or artifact-bound checkpoint kind", "bytes 2–17: artifact identity", "bytes 18–33: endpoint and query scope digest (checkpoints use a schema-bound checkpoint scope)", "bytes 34–41: snapshot version for discovery (zero for deltas/checkpoints)", "bytes 42–49: fixed event watermark for delta pages (zero for snapshots/checkpoints)", "bytes 50–57: last delivered thread/event sequence or checkpoint sequence"},
+			"binding":  []string{"cursor/schema version", "artifact identity", "endpoint and normalized query for bounded page cursors", "fixed snapshot version or delta watermark", "last delivered item or completed checkpoint"},
+			"handoff":  "a complete discovery page returns events_cursor at its exact snapshot watermark; a complete delta page returns checkpoint_cursor for the next pull; partial delta pages return next_cursor tied to the fixed watermark",
+			"expiry":   "no time expiry; discovery page cursors require an unchanged snapshot; checkpoint and delta cursors require the same artifact identity and retained event sequence",
+			"restart":  "409 restart_required for a changed discovery snapshot or an artifact/history identity that no longer reaches a checkpoint or delta watermark",
 		},
 		"operations": map[string]any{
 			"schema":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/schema", "query": "none"},
 			"summary":        map[string]any{"method": "GET", "path": feedbackRESTBase + "/summary", "query": "queries.summary"},
 			"threads":        map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads", "query": "queries.threads", "response_items": "threads"},
-			"discussions":    map[string]any{"method": "GET", "path": feedbackRESTBase + "/discussions", "query": "queries.discussions", "response_schema": map[string]any{"$ref": "#/$defs/discussion_page"}, "response_items": "threads", "includes": []string{"summary", "current state", "originating context", "reply_count", "recent_activity", "up to two surviving attributed previews"}, "snapshot_version": "fixed for every page; a mutation requires an explicit restart", "source": "never included"},
-			"deltas":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/events", "query": "queries.deltas", "response_schema": map[string]any{"$ref": "#/$defs/delta_page"}, "response_items": "events", "watermark": "fixed on the first page; later appends wait for the next pull", "comment_bodies": "never included; deletion is an ordered body-free delete_comment event"},
+			"discussions":    map[string]any{"method": "GET", "path": feedbackRESTBase + "/discussions", "query": "queries.discussions", "response_schema": map[string]any{"$ref": "#/$defs/discussion_page"}, "response_items": "threads", "includes": []string{"summary", "current state", "originating context", "reply_count", "recent_activity", "up to two surviving attributed previews"}, "snapshot_version": "fixed for every page; a mutation requires an explicit restart", "delta_handoff": "events_cursor is returned only with a complete snapshot", "source": "never included"},
+			"deltas":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/events", "query": "queries.deltas", "response_schema": map[string]any{"$ref": "#/$defs/delta_page"}, "response_items": "events", "watermark": "fixed on the first page; later appends wait for the next pull", "checkpoint": "checkpoint_cursor is returned only after a complete pull; nonzero raw after offsets are rejected", "comment_bodies": "never included; deletion is an ordered body-free delete_comment event"},
 			"thread":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}", "query": "queries.thread"},
 			"comments":       map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}/comments", "query": "queries.comments", "response_items": "comments", "deleted_comments": "omitted"},
 			"events":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}/events", "query": "queries.events", "response_items": "events", "comment_bodies": "never included; deletion tombstones are body-free"},
@@ -1839,8 +1892,9 @@ func buildFeedbackSchema() map[string]any {
 			"attribution":        []string{"author_id", "author_name", "author_kind", "identity_status", "submission_channel"},
 			"channel":            "server-derived from the matched write route; web does not prove a browser or human identity",
 			"context":            "selection metadata only; full artifact source and generated contribution spans are omitted",
-			"discussion_preview": "up to two whole surviving comments with author_id, author_name, author_kind, identity_status and submission_channel; preview_truncated and comments_next_cursor identify older-page continuation",
+			"discussion_preview": "up to two whole surviving comments with author_id, author_name, author_kind, identity_status and submission_channel; previews are removed only as whole comments when needed to satisfy the 16384-byte hard limit; preview_truncated and comments_next_cursor continue from the last preview delivered, including before the first comment when none fit",
 			"synchronization":    "discussion pages target 8192 serialized JSON bytes and never exceed 16384; delta pages use the same bounds; complete and partial are explicit; UTF-8 comment bodies are not split",
+			"bounded_read":       "new source-free summary/discovery/thread/delta reads reject metadata over 1048576 bytes, snapshots over 8388608 bytes, more than 16384 retained revisions, more than 20000 threads or more than 20000 events before unbounded work; cancellation ends validation/scanning and no partial result or cursor is returned",
 			"delta_deletion":     "create/reply events omit the mutable deleted flag; a later body-free delete_comment event carries the tombstone so fixed-watermark pages remain stable",
 		},
 		"cors": map[string]any{
@@ -1859,6 +1913,7 @@ func buildFeedbackSchema() map[string]any {
 			"400 invalid_slug":                    "project or artifact path is invalid",
 			"400 invalid_query":                   "unknown, duplicate, blank, malformed, unsupported or out-of-range query parameter",
 			"400 invalid_cursor":                  "malformed cursor or cursor bound to another view/filter/thread/limit",
+			"400 identity_cursor_required":        "nonzero delta offsets require an artifact-bound cursor returned by a complete snapshot or delta pull",
 			"403 invalid_origin":                  "Origin is null, duplicate, malformed or not allowed",
 			"403 invalid_preflight":               "CORS preflight requests an unsupported method or header",
 			"401 unauthorized":                    "management moderation and every MCP operation require the existing bearer token",
@@ -1872,13 +1927,14 @@ func buildFeedbackSchema() map[string]any {
 			"409 restart_required":                "discovery snapshot changed or the delta artifact/history no longer reaches its watermark; restart discovery or take a new snapshot",
 			"413 payload_too_large":               "raw JSON exceeds 8192 bytes",
 			"413 anchor_too_large":                "raw anchor value exceeds 2048 bytes",
-			"413 feedback_page_item_too_large":    "one whole discussion/event item exceeds the 16384-byte hard page limit",
+			"413 feedback_page_item_too_large":    "one whole discussion/event item or discussion record without previews exceeds the 16384-byte hard page limit",
 			"415 unsupported_media_type":          "writes require exactly one application/json Content-Type with optional UTF-8 charset",
 			"415 unsupported_content_encoding":    "writes allow absent Content-Encoding or identity only",
 			"422 stored_projection_unavailable":   "trusted stored projection validation is not installed or available; this build has the AID-26.15 adapter",
 			"429 feedback_overloaded":             "four active operations and eight queued; Retry-After is 2 seconds",
 			"500 internal_error":                  "unexpected feedback operation failure",
 			"503 feedback_storage_unavailable":    "revision storage is unavailable",
+			"503 feedback_read_unavailable":       "retained feedback exceeds bounded metadata, snapshot or collection limits; no partial result was returned",
 			"503 feedback_validation_busy":        "stored projection validation is busy; retry the same intent",
 			"503 feedback_validation_unavailable": "retained source validation is unavailable or retained metadata exceeds stored projection validation limits",
 			"503 feedback_timeout":                "response budget expired before storage work began; retrying the same operation ID is determinate",
@@ -1984,6 +2040,7 @@ func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {
 	discussionProperties["watermark"] = integer()
 	discussionProperties["summary"] = summary
 	discussionProperties["threads"] = map[string]any{"type": "array", "items": threadCard, "maxItems": discussionPageMax}
+	discussionProperties["events_cursor"] = map[string]any{"type": "string", "maxLength": discussionCursorMax, "pattern": "^[A-Za-z0-9_-]+$", "description": "artifact-bound delta start cursor; present only after the complete snapshot"}
 	discussionPage := object([]string{"schema_version", "artifact_id", "snapshot_version", "watermark", "target_bytes", "summary", "threads", "complete", "partial"}, discussionProperties)
 	deltaProperties := make(map[string]any, len(pageCommon)+7)
 	for key, value := range pageCommon {
@@ -1995,6 +2052,7 @@ func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {
 	deltaProperties["last_sequence"] = integer()
 	deltaProperties["events"] = map[string]any{"type": "array", "items": event, "maxItems": discussionPageMax}
 	deltaProperties["newer_events_available"] = map[string]any{"type": "boolean"}
+	deltaProperties["checkpoint_cursor"] = map[string]any{"type": "string", "maxLength": discussionCursorMax, "pattern": "^[A-Za-z0-9_-]+$", "description": "artifact-bound cursor for the next pull; present only after a complete fixed-watermark pull"}
 	deltaPage := object([]string{"schema_version", "artifact_id", "after_sequence", "watermark", "current_version", "last_sequence", "target_bytes", "events", "complete", "partial", "newer_events_available"}, deltaProperties)
 
 	return map[string]any{

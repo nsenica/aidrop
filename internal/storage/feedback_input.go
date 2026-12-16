@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -235,7 +236,17 @@ func checkFeedbackFields(decoder *json.Decoder) error {
 // encoding/json otherwise replaces unpaired escaped UTF-16 surrogates with
 // U+FFFD. Accept a literal or escaped U+FFFD, and reject malformed pairs.
 func validFeedbackUnicodeEscapes(body []byte) bool {
+	valid, _ := validFeedbackUnicodeEscapesWithContext(context.Background(), body)
+	return valid
+}
+
+func validFeedbackUnicodeEscapesWithContext(ctx context.Context, body []byte) (bool, error) {
 	for i := 0; i+1 < len(body); i++ {
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
 		if body[i] != '\\' {
 			continue
 		}
@@ -248,16 +259,16 @@ func validFeedbackUnicodeEscapes(body []byte) bool {
 		switch first {
 		case "d8", "d9", "da", "db":
 			if i+6 >= len(body) || body[i+1] != '\\' || body[i+2] != 'u' {
-				return false
+				return false, nil
 			}
 			second := strings.ToLower(string(body[i+3 : i+5]))
 			if second != "dc" && second != "dd" && second != "de" && second != "df" {
-				return false
+				return false, nil
 			}
 			i += 6
 		case "dc", "dd", "de", "df":
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }

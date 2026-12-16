@@ -38,7 +38,7 @@ type feedbackMCPThreadInput struct {
 type feedbackMCPDeltaInput struct {
 	Project     string  `json:"project" jsonschema:"project slug"`
 	Artifact    string  `json:"artifact" jsonschema:"artifact slug"`
-	After       *uint64 `json:"after,omitempty" jsonschema:"last delivered event sequence; default 0 on the first page"`
+	After       *uint64 `json:"after,omitempty" jsonschema:"optional initial offset; only 0 is accepted without an artifact-bound checkpoint cursor"`
 	Limit       *int    `json:"limit,omitempty" jsonschema:"whole events per page, 1–50, default 50"`
 	TargetBytes *int    `json:"target_bytes,omitempty" jsonschema:"serialized page target in bytes, 1024–16384, default 8192"`
 	Cursor      string  `json:"cursor,omitempty" jsonschema:"opaque fixed-watermark continuation cursor"`
@@ -109,15 +109,15 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 		if input.RevisionID != "" && !storage.ValidRevisionID(input.RevisionID) {
 			return feedbackMCPError(feedbackError(http.StatusBadRequest, "invalid_query", "revision_id must be 32 lowercase hexadecimal characters"), ""), nil, nil
 		}
-		value, err := runMCPFeedback(ctx, "", false, func() (feedbackSummaryResponse, error) {
-			state, err := app.loadFeedbackReadState(input.Project, input.Artifact)
+		value, err := runMCPFeedbackRead(ctx, func(readCtx context.Context) (feedbackSummaryResponse, error) {
+			state, err := app.loadBoundedFeedbackReadState(readCtx, input.Project, input.Artifact)
 			if err != nil {
 				return feedbackSummaryResponse{}, err
 			}
 			if input.RevisionID != "" && !state.view.HasRevision(input.RevisionID) {
 				return feedbackSummaryResponse{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "retained revision is unavailable")
 			}
-			return summarizeFeedbackView(state.view, state.identity.ArtifactID, input.RevisionID), nil
+			return summarizeFeedbackViewContext(readCtx, state.view, state.identity.ArtifactID, input.RevisionID)
 		})
 		if err != nil {
 			return feedbackMCPError(err, ""), nil, nil
@@ -128,7 +128,7 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Name: "feedback_discover", Title: "Discover feedback discussions", Annotations: readOnly,
 		InputSchema: inputSchemas["discover"],
-		Description: "Return one compact source-free snapshot: summary, ordered thread records, up to two surviving attributed comment previews, state, originating context, reply counts, recent activity and explicit continuations. A public artifact link uses /p/{project}/{artifact}; pass those slugs. Snapshot cursors require an unchanged feedback version or a restart. /mcp requires the management bearer and does not prove authorship.",
+		Description: "Return one compact source-free snapshot: summary, ordered thread records, up to two surviving attributed comment previews, state, originating context, reply counts, recent activity and explicit continuations. A completed snapshot includes an artifact-bound events_cursor for the first delta pull. A public artifact link uses /p/{project}/{artifact}; pass those slugs. Snapshot cursors require an unchanged feedback version or a restart. /mcp requires the management bearer and does not prove authorship.",
 	}, func(ctx context.Context, request *mcp.CallToolRequest, input feedbackMCPDiscoverInput) (*mcp.CallToolResult, any, error) {
 		if err := validateMCPRawFeedbackArguments(request, false); err != nil {
 			return feedbackMCPError(err, ""), nil, nil
@@ -144,8 +144,8 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 		if err != nil {
 			return feedbackMCPError(err, ""), nil, nil
 		}
-		page, err := runMCPFeedback(ctx, "", false, func() (discussionPageResponse, error) {
-			state, err := app.loadFeedbackReadState(input.Project, input.Artifact)
+		page, err := runMCPFeedbackRead(ctx, func(readCtx context.Context) (discussionPageResponse, error) {
+			state, err := app.loadBoundedFeedbackReadState(readCtx, input.Project, input.Artifact)
 			if err != nil {
 				return discussionPageResponse{}, err
 			}
@@ -164,7 +164,7 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 				}
 				after = cursor.lastSequence
 			}
-			page, _, err := buildDiscussionPage(state.view, state.identity.ArtifactID, query, after, scope)
+			page, _, err := buildDiscussionPage(readCtx, state.view, state.identity.ArtifactID, query, after, scope)
 			return page, err
 		})
 		if err != nil {
@@ -194,8 +194,8 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 		if input.RevisionID != "" && !storage.ValidRevisionID(input.RevisionID) {
 			return feedbackMCPError(feedbackError(http.StatusBadRequest, "invalid_query", "revision_id must be 32 lowercase hexadecimal characters"), ""), nil, nil
 		}
-		item, err := runMCPFeedback(ctx, "", false, func() (discussionThreadResponse, error) {
-			state, err := app.loadFeedbackReadState(input.Project, input.Artifact)
+		item, err := runMCPFeedbackRead(ctx, func(readCtx context.Context) (discussionThreadResponse, error) {
+			state, err := app.loadBoundedFeedbackReadState(readCtx, input.Project, input.Artifact)
 			if err != nil {
 				return discussionThreadResponse{}, err
 			}
@@ -203,7 +203,7 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 			if !found || input.RevisionID != "" && thread.RevisionID != input.RevisionID {
 				return discussionThreadResponse{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "thread or retained revision is unavailable")
 			}
-			return buildDiscussionThread(state.view, state.identity.ArtifactID, input.ThreadID)
+			return buildDiscussionThread(readCtx, state.view, state.identity.ArtifactID, input.ThreadID)
 		})
 		if err != nil {
 			return feedbackMCPError(err, ""), nil, nil
@@ -214,7 +214,7 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 	mcp.AddTool(mcpServer, &mcp.Tool{
 		Name: "feedback_deltas", Title: "Pull feedback deltas", Annotations: readOnly,
 		InputSchema: inputSchemas["deltas"],
-		Description: "Pull ordered, body-free feedback events after a delivered sequence through a fixed watermark. Continuation cursors keep that watermark across appends and service restarts; later writes remain for the next pull. Do not checkpoint past the last delivered event.",
+		Description: "Pull ordered, body-free feedback events through a fixed watermark. Start with the completed snapshot's events_cursor, or after=0 for a full pull; later pages use next_cursor. A complete pull returns checkpoint_cursor for the next pull. Newer writes remain for that next pull.",
 	}, func(ctx context.Context, request *mcp.CallToolRequest, input feedbackMCPDeltaInput) (*mcp.CallToolResult, any, error) {
 		if err := validateMCPRawFeedbackArguments(request, false); err != nil {
 			return feedbackMCPError(err, ""), nil, nil
@@ -230,29 +230,46 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 		if err != nil {
 			return feedbackMCPError(err, ""), nil, nil
 		}
-		page, err := runMCPFeedback(ctx, "", false, func() (feedbackDeltaPageResponse, error) {
-			state, err := app.loadFeedbackReadState(input.Project, input.Artifact)
+		page, err := runMCPFeedbackRead(ctx, func(readCtx context.Context) (feedbackDeltaPageResponse, error) {
+			state, err := app.loadBoundedFeedbackReadState(readCtx, input.Project, input.Artifact)
 			if err != nil {
 				return feedbackDeltaPageResponse{}, err
 			}
 			scope := discussionScope(discussionCursorDelta, query.limit, query.targetBytes)
 			after, watermark := query.after, state.view.Version()
 			if cursor != nil {
-				if cursor.kind != discussionCursorDelta || cursor.scope != scope {
+				if cursor.kind == discussionCursorCheckpoint {
+					if cursor.scope != discussionCheckpointScope() {
+						return feedbackDeltaPageResponse{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "checkpoint cursor belongs to a different schema or endpoint")
+					}
+					if cursor.artifactID != state.identity.ArtifactID || cursor.lastSequence > state.view.Version() {
+						return feedbackDeltaPageResponse{}, feedbackError(http.StatusConflict, "restart_required", "the artifact identity or committed sequence no longer reaches this checkpoint")
+					}
+					if cursor.lastSequence > 0 {
+						if _, ok := state.view.Event(cursor.lastSequence); !ok {
+							return feedbackDeltaPageResponse{}, feedbackError(http.StatusConflict, "restart_required", "the committed event sequence no longer reaches this checkpoint")
+						}
+					}
+					after, watermark = cursor.lastSequence, state.view.Version()
+				} else if cursor.kind == discussionCursorDelta {
+					if cursor.scope != scope {
+						return feedbackDeltaPageResponse{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor belongs to a different endpoint, schema or query")
+					}
+					if cursor.artifactID != state.identity.ArtifactID || cursor.watermark > state.view.Version() || cursor.lastSequence > state.view.Version() {
+						return feedbackDeltaPageResponse{}, feedbackError(http.StatusConflict, "restart_required", "the artifact identity or committed sequence no longer reaches this delta cursor")
+					}
+					if _, ok := state.view.Event(cursor.lastSequence); !ok {
+						return feedbackDeltaPageResponse{}, feedbackError(http.StatusConflict, "restart_required", "the committed event sequence no longer reaches this delta cursor")
+					}
+					after, watermark = cursor.lastSequence, cursor.watermark
+				} else {
 					return feedbackDeltaPageResponse{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "cursor belongs to a different endpoint, schema or query")
 				}
-				if cursor.artifactID != state.identity.ArtifactID || cursor.watermark > state.view.Version() || cursor.lastSequence > state.view.Version() {
-					return feedbackDeltaPageResponse{}, feedbackError(http.StatusConflict, "restart_required", "the artifact identity or committed sequence no longer reaches this delta cursor")
-				}
-				if _, ok := state.view.Event(cursor.lastSequence); !ok {
-					return feedbackDeltaPageResponse{}, feedbackError(http.StatusConflict, "restart_required", "the committed event sequence no longer reaches this delta cursor")
-				}
-				after, watermark = cursor.lastSequence, cursor.watermark
 			}
 			if after > state.view.Version() || after > watermark {
 				return feedbackDeltaPageResponse{}, feedbackError(http.StatusBadRequest, "invalid_cursor", "after sequence exceeds the committed watermark")
 			}
-			page, _, err := buildFeedbackDeltaPage(state.view, state.identity.ArtifactID, after, watermark, query, scope)
+			page, _, err := buildFeedbackDeltaPage(readCtx, state.view, state.identity.ArtifactID, after, watermark, query, scope)
 			return page, err
 		})
 		if err != nil {
@@ -395,7 +412,7 @@ func feedbackMCPInputSchemas() map[string]any {
 		addAuthors(properties)
 		return properties
 	}
-	uint64Schema := map[string]any{"type": "integer", "minimum": json.Number("0"), "maximum": json.Number("18446744073709551615"), "description": "last delivered sequence; defaults to 0 on the first page and cannot be combined with cursor"}
+	uint64Schema := map[string]any{"type": "integer", "const": json.Number("0"), "description": "only 0 is accepted without an artifact-bound checkpoint cursor"}
 	positiveVersion := map[string]any{"type": "integer", "minimum": json.Number("1"), "maximum": json.Number("18446744073709551615")}
 
 	discover := base()
@@ -496,6 +513,9 @@ func (input feedbackMCPDeltaInput) deltaQuery() (deltaQuery, error) {
 	if query.cursor != "" && query.afterSet {
 		return deltaQuery{}, feedbackError(http.StatusBadRequest, "invalid_query", "after is only accepted on the first delta page; the cursor carries continuation")
 	}
+	if query.afterSet && query.after != 0 {
+		return deltaQuery{}, feedbackError(http.StatusBadRequest, "identity_cursor_required", "nonzero checkpoints require an artifact-bound cursor from a completed snapshot or delta pull")
+	}
 	return query, nil
 }
 
@@ -555,7 +575,19 @@ func summarizeFeedbackView(view *storage.FeedbackView, artifactID, revisionFilte
 	}
 }
 
-func buildDiscussionThread(view *storage.FeedbackView, artifactID, threadID string) (discussionThreadResponse, error) {
+func summarizeFeedbackViewContext(ctx context.Context, view *storage.FeedbackView, artifactID, revisionFilter string) (feedbackSummaryResponse, error) {
+	stats, err := collectFeedbackStatsWithContext(ctx, view, revisionFilter)
+	if err != nil {
+		return feedbackSummaryResponse{}, feedbackReadContextError(ctx)
+	}
+	return feedbackSummaryResponse{
+		ArtifactID: artifactID, RevisionID: revisionFilter, Version: view.Version(),
+		ThreadCount: stats.threads, OpenThreadCount: stats.open,
+		ResolvedThreadCount: stats.resolved, CommentCount: stats.comments,
+	}, nil
+}
+
+func buildDiscussionThread(ctx context.Context, view *storage.FeedbackView, artifactID, threadID string) (discussionThreadResponse, error) {
 	thread, found := view.Thread(threadID)
 	if !found {
 		return discussionThreadResponse{}, feedbackError(http.StatusNotFound, "feedback_unavailable", "thread or retained revision is unavailable")
@@ -564,6 +596,11 @@ func buildDiscussionThread(view *storage.FeedbackView, artifactID, threadID stri
 		thread: thread, preview: make([]feedbackCommentPreview, 0, discussionPreviewMax),
 	}
 	for sequence := uint64(1); sequence <= view.Version(); sequence++ {
+		if sequence&255 == 1 {
+			if err := feedbackReadContextError(ctx); err != nil {
+				return discussionThreadResponse{}, err
+			}
+		}
 		event, ok := view.Event(sequence)
 		if !ok || event.ThreadID != threadID {
 			continue
@@ -590,7 +627,6 @@ func buildDiscussionThread(view *storage.FeedbackView, artifactID, threadID stri
 			ThreadID: threadID, CommentID: event.CommentID, RevisionID: event.RevisionID,
 			Sequence: event.Sequence, Body: *comment.Body, Attribution: event.FeedbackAttribution,
 		})
-		builder.lastPreviewSeq = event.Sequence
 	}
 	item := discussionThreadResponse{
 		Thread: publicFeedbackThread(builder.thread), CreatedBy: builder.createdBy,
@@ -599,14 +635,9 @@ func buildDiscussionThread(view *storage.FeedbackView, artifactID, threadID stri
 		PreviewTruncated: builder.commentCount > len(builder.preview),
 	}
 	if item.PreviewTruncated {
-		cursor, err := encodeFeedbackCursor(feedbackCursor{
-			View: "comments", ArtifactID: artifactID, RevisionID: thread.RevisionID,
-			ThreadID: threadID, Limit: feedbackPageDefault, SnapshotVersion: view.Version(), LastSequence: builder.lastPreviewSeq,
-		})
-		if err != nil {
+		if err := setCommentsContinuation(&item, artifactID, view.Version()); err != nil {
 			return discussionThreadResponse{}, err
 		}
-		item.CommentsNextCursor = cursor
 	}
 	return item, nil
 }
@@ -642,6 +673,14 @@ func runMCPFeedback[T any](ctx context.Context, operationID string, write bool, 
 	case <-ctx.Done():
 		return mcpTimeoutValue[T](operationID, write, started.Load())
 	}
+}
+
+func runMCPFeedbackRead[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+	readCtx, cancel := context.WithTimeout(ctx, feedbackBudget)
+	defer cancel()
+	return runMCPFeedback(readCtx, "", false, func() (T, error) {
+		return fn(readCtx)
+	})
 }
 
 func mcpTimeoutValue[T any](operationID string, write, started bool) (T, error) {

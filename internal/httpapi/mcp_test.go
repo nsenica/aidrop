@@ -408,6 +408,62 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 		t.Fatal("MCP discovery disclosed artifact source")
 	}
 
+	// Raw '<' characters fit the public request limit but json.Marshal escapes
+	// each one to six wire bytes in the discovery preview. The thread and its
+	// attribution must remain discoverable while the complete comment moves to
+	// the explicit comments continuation.
+	escapedComment := strings.Repeat("<", 4096)
+	escapedInput := []byte(`{"artifact_id":"` + metadata.ArtifactID + `","revision_id":"` + metadata.RevisionID +
+		`","operation_id":"` + syncTestID(955) + `","anchor":{"type":"revision_only"},"body":"` + escapedComment +
+		`","author_id":"agent:escaped","author_name":"Escaped Agent","author_kind":"agent"}`)
+	if len(escapedInput) > feedbackRawBodyLimit {
+		t.Fatalf("escaped fixture request is %d bytes; request limit is %d", len(escapedInput), feedbackRawBodyLimit)
+	}
+	escapedCreate := performRequest(handler, http.MethodPost, feedbackBase+"/feedback", "", "application/json", escapedInput)
+	var escapedResult storage.FeedbackResult
+	if escapedCreate.Code != http.StatusCreated || json.Unmarshal(escapedCreate.Body.Bytes(), &escapedResult) != nil {
+		t.Fatalf("create escaped legal comment status=%d body=%s", escapedCreate.Code, escapedCreate.Body.String())
+	}
+	escapedREST := performRequest(handler, http.MethodGet, feedbackBase+"/discussions?target_bytes=16384", "", "", nil)
+	var escapedRESTPage discussionPageResponse
+	if escapedREST.Code != http.StatusOK || len(escapedREST.Body.Bytes()) > discussionPageHardLimit ||
+		json.Unmarshal(escapedREST.Body.Bytes(), &escapedRESTPage) != nil {
+		t.Fatalf("escaped discovery status=%d bytes=%d body=%s", escapedREST.Code, escapedREST.Body.Len(), escapedREST.Body.String())
+	}
+	var escapedThread *discussionThreadResponse
+	for i := range escapedRESTPage.Threads {
+		if escapedRESTPage.Threads[i].Thread.ID == escapedResult.ThreadID {
+			escapedThread = &escapedRESTPage.Threads[i]
+			break
+		}
+	}
+	if escapedThread == nil || len(escapedThread.Preview) != 0 || !escapedThread.PreviewTruncated ||
+		escapedThread.CommentsNextCursor == "" || escapedThread.CreatedBy.AuthorID != "agent:escaped" ||
+		escapedThread.CreatedBy.SubmissionChannel != storage.FeedbackREST || escapedThread.RecentActivity.SubmissionChannel != storage.FeedbackREST {
+		t.Fatalf("escaped comment lost its thread, attribution or continuation: %+v", escapedThread)
+	}
+	commentsCursor, err := decodeFeedbackCursor(escapedThread.CommentsNextCursor)
+	if err != nil || commentsCursor == nil || commentsCursor.LastSequence != 0 {
+		t.Fatalf("escaped comment cursor does not restart before the first comment: cursor=%+v err=%v", commentsCursor, err)
+	}
+	continuedComments := performRequest(handler, http.MethodGet,
+		feedbackBase+"/threads/"+escapedResult.ThreadID+"/comments?limit=50&cursor="+escapedThread.CommentsNextCursor, "", "", nil)
+	var escapedComments struct {
+		Comments []storage.FeedbackResult `json:"comments"`
+	}
+	if continuedComments.Code != http.StatusOK || json.Unmarshal(continuedComments.Body.Bytes(), &escapedComments) != nil ||
+		len(escapedComments.Comments) != 1 || escapedComments.Comments[0].Body == nil || *escapedComments.Comments[0].Body != escapedComment {
+		t.Fatalf("escaped comment continuation status=%d body=%s", continuedComments.Code, continuedComments.Body.String())
+	}
+	escapedMCP := callMCPTool(t, session, "feedback_discover", map[string]any{
+		"project": project, "artifact": artifact, "target_bytes": discussionPageHardLimit,
+	})
+	var escapedMCPPage discussionPageResponse
+	if escapedMCP.IsError || json.Unmarshal(byteMustJSON(t, structuredMap(t, escapedMCP)), &escapedMCPPage) != nil ||
+		!reflect.DeepEqual(escapedMCPPage, escapedRESTPage) || len(byteMustJSON(t, structuredMap(t, escapedMCP))) > discussionPageHardLimit {
+		t.Fatalf("escaped MCP discovery failed or diverged: MCP=%+v REST=%+v", escapedMCPPage, escapedRESTPage)
+	}
+
 	getThread := callMCPTool(t, session, "feedback_get_thread", map[string]any{
 		"project": project, "artifact": artifact, "thread_id": createdFeedback.ThreadID, "revision_id": metadata.RevisionID,
 	})
@@ -432,9 +488,9 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 	if resolve.IsError {
 		t.Fatalf("resolve through MCP: %+v", resolve)
 	}
-	resolvedPull := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "after": uint64(0), "limit": 1})
+	resolvedPull := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "after": uint64(0), "limit": 2})
 	resolvedPage := structuredMap(t, resolvedPull)
-	if resolvedPull.IsError || resolvedPage["watermark"] != float64(3) || resolvedPage["next_cursor"] == "" {
+	if resolvedPull.IsError || resolvedPage["watermark"] != float64(4) || resolvedPage["next_cursor"] == "" {
 		t.Fatalf("first MCP fixed-watermark page=%+v", resolvedPull)
 	}
 
@@ -446,9 +502,10 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 		t.Fatalf("reopen through MCP: %+v", reopen)
 	}
 	cursor := resolvedPage["next_cursor"].(string)
-	continued := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "limit": 1, "cursor": cursor})
+	continued := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "limit": 2, "cursor": cursor})
 	continuedData := structuredMap(t, continued)
-	if continued.IsError || continuedData["watermark"] != float64(3) || continuedData["newer_events_available"] != true {
+	if continued.IsError || continuedData["watermark"] != float64(4) || continuedData["complete"] != true ||
+		continuedData["newer_events_available"] != true || continuedData["checkpoint_cursor"] == "" {
 		t.Fatalf("MCP delta continuation changed fixed watermark: %+v", continued)
 	}
 	pageEvents := continuedData["events"].([]any)
@@ -461,16 +518,8 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 			t.Fatalf("concurrent MCP append entered the fixed watermark: %+v", event)
 		}
 	}
-	finalFixedPage := callMCPTool(t, session, "feedback_deltas", map[string]any{
-		"project": project, "artifact": artifact, "limit": 1, "cursor": continuedData["next_cursor"],
-	})
-	finalFixedData := structuredMap(t, finalFixedPage)
-	if finalFixedPage.IsError || finalFixedData["watermark"] != float64(3) || finalFixedData["complete"] != true || finalFixedData["newer_events_available"] != true {
-		t.Fatalf("final fixed-watermark MCP page=%+v", finalFixedPage)
-	}
-	finalFixedEvents := finalFixedData["events"].([]any)
-	if len(finalFixedEvents) != 1 || nestedMap(t, finalFixedEvents[0])["action"] != string(storage.FeedbackResolved) {
-		t.Fatalf("final fixed-watermark page did not deliver the resolve event: %+v", finalFixedEvents)
+	if len(pageEvents) != 2 || nestedMap(t, pageEvents[1])["action"] != string(storage.FeedbackResolved) {
+		t.Fatalf("completed fixed-watermark page did not deliver the resolve event: %+v", pageEvents)
 	}
 
 	deleteComment := callMCPTool(t, session, "feedback_moderate", map[string]any{
@@ -481,9 +530,11 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 	if deleteComment.IsError {
 		t.Fatalf("delete comment through MCP: %+v", deleteComment)
 	}
-	nextDelta := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "after": uint64(3)})
+	nextDelta := callMCPTool(t, session, "feedback_deltas", map[string]any{
+		"project": project, "artifact": artifact, "cursor": continuedData["checkpoint_cursor"],
+	})
 	nextData := structuredMap(t, nextDelta)
-	if nextDelta.IsError || nextData["watermark"] != float64(5) {
+	if nextDelta.IsError || nextData["watermark"] != float64(6) {
 		t.Fatalf("next MCP delta pull=%+v", nextDelta)
 	}
 	nextEvents := nextData["events"].([]any)
@@ -525,8 +576,10 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 		if response.Result.IsError || response.Result.StructuredContent["ok"] == false {
 			failures++
 		}
-		if next, ok := response.Result.StructuredContent["next_cursor"].(string); ok && next != "" {
-			continuations++
+		for _, key := range []string{"next_cursor", "events_cursor", "checkpoint_cursor"} {
+			if next, ok := response.Result.StructuredContent[key].(string); ok && next != "" {
+				continuations++
+			}
 		}
 	}
 	if len(envelopes) == 0 || failures < 3 || continuations < 2 {
