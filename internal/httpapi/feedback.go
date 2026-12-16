@@ -162,6 +162,8 @@ func (s *server) registerFeedbackRoutes(mux *http.ServeMux) {
 
 	register(feedbackRESTBase+"/schema", http.MethodGet, "Content-Type", s.feedbackSchema)
 	register(feedbackRESTBase+"/summary", http.MethodGet, "Content-Type", s.feedbackSummary)
+	register(feedbackRESTBase+"/discussions", http.MethodGet, "Content-Type", s.feedbackDiscussions)
+	register(feedbackRESTBase+"/events", http.MethodGet, "Content-Type", s.feedbackDeltas)
 	register(feedbackRESTBase+"/threads", http.MethodGet, "Content-Type", s.feedbackThreads)
 	register(feedbackRESTBase+"/threads/{thread}", http.MethodGet, "Content-Type", s.feedbackThread)
 	register(feedbackRESTBase+"/threads/{thread}/comments", "GET, POST", "Content-Type", s.feedbackComments)
@@ -1692,6 +1694,10 @@ func buildFeedbackSchema() map[string]any {
 	object := func(required []string, properties map[string]any) map[string]any {
 		return map[string]any{"type": "object", "required": required, "properties": properties, "additionalProperties": false}
 	}
+	definitions := feedbackAnchorDefinitions(id, sha, quote)
+	for name, definition := range feedbackSyncResponseDefinitions(id) {
+		definitions[name] = definition
+	}
 	anchor := map[string]any{
 		"type": "object",
 		"oneOf": []any{
@@ -1722,7 +1728,11 @@ func buildFeedbackSchema() map[string]any {
 	}
 	queryRevision := map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$"}
 	queryLimit := map[string]any{"type": "string", "pattern": "^(?:[1-9]|[1-9][0-9]|100)$", "default": "50", "description": "canonical decimal count of whole items, 1–100"}
+	queryDiscussionLimit := map[string]any{"type": "string", "pattern": "^(?:[1-9]|[1-4][0-9]|50)$", "default": "10", "description": "canonical decimal count of whole discussion records, 1–50"}
+	queryDeltaLimit := map[string]any{"type": "string", "pattern": "^(?:[1-9]|[1-4][0-9]|50)$", "default": "50", "description": "canonical decimal count of whole events, 1–50"}
+	queryTargetBytes := map[string]any{"type": "string", "pattern": "^(?:10(?:2[4-9]|[3-9][0-9])|1[1-9][0-9]{2}|[2-9][0-9]{3}|1[0-5][0-9]{3}|16(?:[0-2][0-9]{2}|3[0-7][0-9]|38[0-4]))$", "default": "8192", "description": "canonical decimal serialized-byte target, 1024–16384; a single whole item may exceed the target but never the hard page limit"}
 	queryCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url cursor; current v2 responses are 91 characters"}
+	syncCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": discussionCursorMax, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url synchronization cursor; v1 responses are 78 characters"}
 	return map[string]any{
 		"$schema":        "https://json-schema.org/draft/2020-12/schema",
 		"schema_version": 1,
@@ -1752,13 +1762,21 @@ func buildFeedbackSchema() map[string]any {
 			"queue_wait_ms":                           feedbackQueueWait.Milliseconds(),
 			"response_budget_ms":                      feedbackBudget.Milliseconds(),
 			"retry_after_seconds":                     2,
+			"discussion_items_default":                discussionPageDefault,
+			"discussion_items_max":                    discussionPageMax,
+			"discussion_preview_comments_max":         discussionPreviewMax,
+			"sync_page_target_bytes_default":          discussionTargetBytes,
+			"sync_page_hard_bytes":                    discussionPageHardLimit,
+			"sync_cursor_unpadded_base64url_chars":    discussionCursorMax,
 		},
 		"queries": map[string]any{
-			"summary":  map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
-			"threads":  map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
-			"thread":   map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
-			"comments": map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
-			"events":   map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
+			"summary":     map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
+			"threads":     map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
+			"discussions": map[string]any{"type": "object", "allowed": []string{"limit", "target_bytes", "cursor"}, "properties": map[string]any{"limit": queryDiscussionLimit, "target_bytes": queryTargetBytes, "cursor": syncCursor}, "additionalProperties": false},
+			"deltas":      map[string]any{"type": "object", "allowed": []string{"after", "limit", "target_bytes", "cursor"}, "properties": map[string]any{"after": map[string]any{"type": "string", "pattern": "^(?:0|[1-9][0-9]*)$", "description": "last delivered event sequence; cursor is mutually exclusive"}, "limit": queryDeltaLimit, "target_bytes": queryTargetBytes, "cursor": syncCursor}, "additionalProperties": false},
+			"thread":      map[string]any{"type": "object", "allowed": []string{"revision_id"}, "properties": map[string]any{"revision_id": queryRevision}, "additionalProperties": false},
+			"comments":    map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
+			"events":      map[string]any{"type": "object", "allowed": []string{"revision_id", "limit", "cursor"}, "properties": map[string]any{"revision_id": queryRevision, "limit": queryLimit, "cursor": queryCursor}, "additionalProperties": false},
 			"rules": []string{
 				"revision_id must identify a retained revision; omission selects artifact-wide summary/list and the scoped thread revision for comments/events",
 				"only paginated routes accept limit and cursor; all writes and schema discovery reject every query parameter",
@@ -1790,10 +1808,19 @@ func buildFeedbackSchema() map[string]any {
 			"binding": []string{"view", "artifact_id", "revision_id filter", "thread_id", "effective limit", "snapshot_version", "last_sequence"},
 			"order":   "ascending create/comment/event sequence; a mutation or recreated artifact makes a cursor stale",
 		},
+		"synchronization_cursor": map[string]any{
+			"encoding": "v1 fixed 58-byte tuple encoded as 78 unpadded base64url characters",
+			"layout":   []string{"byte 0: cursor/schema version 1; byte 1: snapshot or delta kind", "bytes 2–17: artifact identity", "bytes 18–33: endpoint and query scope digest", "bytes 34–41: snapshot version for discovery (zero for deltas)", "bytes 42–49: fixed event watermark for deltas (zero for snapshots)", "bytes 50–57: last delivered thread-creation or event sequence"},
+			"binding":  []string{"cursor/schema version", "artifact identity", "endpoint and normalized query", "fixed snapshot version or delta watermark", "last delivered item"},
+			"expiry":   "no time expiry; discovery cursors require an unchanged snapshot; delta cursors remain valid while the artifact identity and event sequence through the watermark are retained",
+			"restart":  "409 restart_required for a changed discovery snapshot or an artifact/history identity that no longer reaches a delta watermark",
+		},
 		"operations": map[string]any{
 			"schema":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/schema", "query": "none"},
 			"summary":        map[string]any{"method": "GET", "path": feedbackRESTBase + "/summary", "query": "queries.summary"},
 			"threads":        map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads", "query": "queries.threads", "response_items": "threads"},
+			"discussions":    map[string]any{"method": "GET", "path": feedbackRESTBase + "/discussions", "query": "queries.discussions", "response_schema": map[string]any{"$ref": "#/$defs/discussion_page"}, "response_items": "threads", "includes": []string{"summary", "current state", "originating context", "reply_count", "recent_activity", "up to two surviving attributed previews"}, "snapshot_version": "fixed for every page; a mutation requires an explicit restart", "source": "never included"},
+			"deltas":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/events", "query": "queries.deltas", "response_schema": map[string]any{"$ref": "#/$defs/delta_page"}, "response_items": "events", "watermark": "fixed on the first page; later appends wait for the next pull", "comment_bodies": "never included; deletion is an ordered body-free delete_comment event"},
 			"thread":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}", "query": "queries.thread"},
 			"comments":       map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}/comments", "query": "queries.comments", "response_items": "comments", "deleted_comments": "omitted"},
 			"events":         map[string]any{"method": "GET", "path": feedbackRESTBase + "/threads/{thread}/events", "query": "queries.events", "response_items": "events", "comment_bodies": "never included; deletion tombstones are body-free"},
@@ -1804,14 +1831,17 @@ func buildFeedbackSchema() map[string]any {
 			"resolve_reopen": map[string]any{"method": "PATCH", "path": feedbackManagementBase, "bearer_required": true, "content_type": "one application/json with optional charset=UTF-8", "content_encoding": "absent or identity", "request_schema": object([]string{"artifact_id", "revision_id", "operation_id", "action", "expected_version"}, threadModerationFields), "action": []string{"resolve", "reopen"}},
 			"delete_comment": map[string]any{"method": "POST", "path": feedbackManagementBase + "/comments/{comment}/delete", "bearer_required": true, "content_type": "one application/json with optional charset=UTF-8", "content_encoding": "absent or identity", "request_schema": object([]string{"artifact_id", "revision_id", "operation_id", "expected_version"}, commentDeleteFields), "action": "selected by path"},
 		},
-		"$defs": feedbackAnchorDefinitions(id, sha, quote),
+		"$defs": definitions,
 		"response_contract": map[string]any{
-			"cache_control": "no-store",
-			"read_headers":  map[string]any{"ETag": "strong representation-specific entity tag", "X-AI-Drop-Feedback-Version": "decimal snapshot version", "Retry-After": "seconds when retry is indicated"},
-			"comment_body":  "plain text in JSON; clients render it as escaped text, never executable HTML",
-			"attribution":   []string{"author_id", "author_name", "author_kind", "identity_status", "submission_channel"},
-			"channel":       "server-derived from the matched write route; web does not prove a browser or human identity",
-			"context":       "selection metadata only; full artifact source and generated contribution spans are omitted",
+			"cache_control":      "no-store",
+			"read_headers":       map[string]any{"ETag": "strong representation-specific entity tag", "X-AI-Drop-Feedback-Version": "decimal snapshot version", "Retry-After": "seconds when retry is indicated"},
+			"comment_body":       "plain text in JSON; clients render it as escaped text, never executable HTML",
+			"attribution":        []string{"author_id", "author_name", "author_kind", "identity_status", "submission_channel"},
+			"channel":            "server-derived from the matched write route; web does not prove a browser or human identity",
+			"context":            "selection metadata only; full artifact source and generated contribution spans are omitted",
+			"discussion_preview": "up to two whole surviving comments with author_id, author_name, author_kind, identity_status and submission_channel; preview_truncated and comments_next_cursor identify older-page continuation",
+			"synchronization":    "discussion pages target 8192 serialized JSON bytes and never exceed 16384; delta pages use the same bounds; complete and partial are explicit; UTF-8 comment bodies are not split",
+			"delta_deletion":     "create/reply events omit the mutable deleted flag; a later body-free delete_comment event carries the tombstone so fixed-watermark pages remain stable",
 		},
 		"cors": map[string]any{
 			"public_methods":             []string{"GET", "POST"},
@@ -1831,7 +1861,7 @@ func buildFeedbackSchema() map[string]any {
 			"400 invalid_cursor":                  "malformed cursor or cursor bound to another view/filter/thread/limit",
 			"403 invalid_origin":                  "Origin is null, duplicate, malformed or not allowed",
 			"403 invalid_preflight":               "CORS preflight requests an unsupported method or header",
-			"401 unauthorized":                    "management moderation requires the existing bearer token",
+			"401 unauthorized":                    "management moderation and every MCP operation require the existing bearer token",
 			"405 method_not_allowed":              "method is not supported on this operation",
 			"400 invalid_body":                    "request body could not be read before the response deadline",
 			"404 feedback_unavailable":            "artifact, retained revision, thread or comment is unavailable",
@@ -1839,8 +1869,10 @@ func buildFeedbackSchema() map[string]any {
 			"409 stale_version":                   "expected_version does not match the thread version",
 			"409 state_conflict":                  "thread already has the requested state",
 			"409 stale_cursor":                    "snapshot changed or artifact identity was recreated; restart pagination",
+			"409 restart_required":                "discovery snapshot changed or the delta artifact/history no longer reaches its watermark; restart discovery or take a new snapshot",
 			"413 payload_too_large":               "raw JSON exceeds 8192 bytes",
 			"413 anchor_too_large":                "raw anchor value exceeds 2048 bytes",
+			"413 feedback_page_item_too_large":    "one whole discussion/event item exceeds the 16384-byte hard page limit",
 			"415 unsupported_media_type":          "writes require exactly one application/json Content-Type with optional UTF-8 charset",
 			"415 unsupported_content_encoding":    "writes allow absent Content-Encoding or identity only",
 			"422 stored_projection_unavailable":   "trusted stored projection validation is not installed or available; this build has the AID-26.15 adapter",
@@ -1857,6 +1889,123 @@ func buildFeedbackSchema() map[string]any {
 			"No source-IP limiter is applied because no trusted-proxy policy exists. Monitor host exposure, retained feedback volume, disk capacity and backups; use management moderation or explicit artifact deletion.",
 			"/mcp remains bearer-authenticated. Publication, update, deletion and moderation remain management-authenticated.",
 		},
+	}
+}
+
+func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {
+	object := func(required []string, properties map[string]any) map[string]any {
+		return map[string]any{"type": "object", "required": required, "properties": properties, "additionalProperties": false}
+	}
+	integer := func() map[string]any {
+		return map[string]any{"type": "integer", "minimum": json.Number("0"), "maximum": json.Number("18446744073709551615")}
+	}
+	count := map[string]any{"type": "integer", "minimum": 0}
+	anchor := map[string]any{
+		"type": "object",
+		"oneOf": []any{
+			map[string]any{"$ref": "#/$defs/revision_only_anchor"},
+			map[string]any{"$ref": "#/$defs/live_hint_anchor"},
+			map[string]any{"$ref": "#/$defs/stored_projection_anchor"},
+			map[string]any{"$ref": "#/$defs/markdown_source_anchor"},
+			map[string]any{"$ref": "#/$defs/markdown_rendered_anchor"},
+		},
+	}
+	context := object([]string{"anchor", "verification_status", "live_page_verified"}, map[string]any{
+		"anchor": anchor,
+		"verification_status": map[string]any{"type": "string", "enum": []string{
+			string(storage.FeedbackUnverified), string(storage.FeedbackVerifiedSource), string(storage.FeedbackVerifiedProjection),
+		}},
+		"live_page_verified": map[string]any{"type": "boolean"},
+	})
+	attribution := map[string]any{
+		"author_id":          map[string]any{"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]*$"},
+		"author_name":        map[string]any{"type": "string", "maxLength": 128, "x-maxUtf8Bytes": 512},
+		"author_kind":        map[string]any{"type": "string", "enum": []string{"human", "agent", "unknown"}},
+		"identity_status":    map[string]any{"type": "string", "const": "declared"},
+		"submission_channel": map[string]any{"type": "string", "enum": []string{string(storage.FeedbackREST), string(storage.FeedbackWeb), string(storage.FeedbackManagementMCP)}},
+	}
+	attributionSchema := object([]string{"author_id", "author_name", "author_kind", "identity_status", "submission_channel"}, attribution)
+	thread := object([]string{"thread_id", "revision_id", "context", "state", "version"}, map[string]any{
+		"thread_id":   id,
+		"revision_id": id,
+		"context":     context,
+		"state":       map[string]any{"type": "string", "enum": []string{string(storage.FeedbackStateOpen), string(storage.FeedbackStateResolved)}},
+		"version":     integer(),
+	})
+	eventProperties := map[string]any{
+		"sequence":       integer(),
+		"thread_id":      id,
+		"action":         map[string]any{"type": "string", "enum": []string{string(storage.FeedbackCreated), string(storage.FeedbackReplied), string(storage.FeedbackResolved), string(storage.FeedbackReopened), string(storage.FeedbackCommentDeleted)}},
+		"state":          map[string]any{"type": "string", "enum": []string{string(storage.FeedbackStateOpen), string(storage.FeedbackStateResolved)}},
+		"thread_version": integer(),
+		"artifact_id":    id,
+		"revision_id":    id,
+		"context":        context,
+	}
+	for key, value := range attribution {
+		eventProperties[key] = value
+	}
+	eventProperties["comment_id"] = id
+	event := object([]string{
+		"sequence", "thread_id", "action", "state", "thread_version", "artifact_id", "revision_id", "context",
+		"author_id", "author_name", "author_kind", "identity_status", "submission_channel",
+	}, eventProperties)
+	preview := object([]string{"thread_id", "comment_id", "revision_id", "sequence", "body", "attribution"}, map[string]any{
+		"thread_id": id, "comment_id": id, "revision_id": id, "sequence": integer(),
+		"body":        map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "x-maxUtf8Bytes": 4096},
+		"attribution": attributionSchema,
+	})
+	threadCardProperties := map[string]any{
+		"thread": thread, "created_by": attributionSchema,
+		"comment_count": count, "reply_count": count,
+		"recent_activity":      event,
+		"preview":              map[string]any{"type": "array", "items": preview, "maxItems": discussionPreviewMax},
+		"preview_truncated":    map[string]any{"type": "boolean"},
+		"comments_next_cursor": map[string]any{"type": "string", "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$"},
+	}
+	threadCard := object([]string{"thread", "created_by", "comment_count", "reply_count", "recent_activity", "preview", "preview_truncated"}, threadCardProperties)
+	summary := object([]string{"artifact_id", "version", "thread_count", "open_thread_count", "resolved_thread_count", "comment_count"}, map[string]any{
+		"artifact_id": id, "revision_id": id, "version": integer(),
+		"thread_count": count, "open_thread_count": count, "resolved_thread_count": count, "comment_count": count,
+	})
+	pageCommon := map[string]any{
+		"schema_version": map[string]any{"type": "integer", "const": discussionSchemaVersion},
+		"artifact_id":    id,
+		"target_bytes":   map[string]any{"type": "integer", "minimum": 1024, "maximum": discussionPageHardLimit},
+		"complete":       map[string]any{"type": "boolean"},
+		"partial":        map[string]any{"type": "boolean"},
+		"next_cursor":    map[string]any{"type": "string", "maxLength": discussionCursorMax, "pattern": "^[A-Za-z0-9_-]+$"},
+	}
+	discussionProperties := make(map[string]any, len(pageCommon)+4)
+	for key, value := range pageCommon {
+		discussionProperties[key] = value
+	}
+	discussionProperties["snapshot_version"] = integer()
+	discussionProperties["watermark"] = integer()
+	discussionProperties["summary"] = summary
+	discussionProperties["threads"] = map[string]any{"type": "array", "items": threadCard, "maxItems": discussionPageMax}
+	discussionPage := object([]string{"schema_version", "artifact_id", "snapshot_version", "watermark", "target_bytes", "summary", "threads", "complete", "partial"}, discussionProperties)
+	deltaProperties := make(map[string]any, len(pageCommon)+7)
+	for key, value := range pageCommon {
+		deltaProperties[key] = value
+	}
+	deltaProperties["after_sequence"] = integer()
+	deltaProperties["watermark"] = integer()
+	deltaProperties["current_version"] = integer()
+	deltaProperties["last_sequence"] = integer()
+	deltaProperties["events"] = map[string]any{"type": "array", "items": event, "maxItems": discussionPageMax}
+	deltaProperties["newer_events_available"] = map[string]any{"type": "boolean"}
+	deltaPage := object([]string{"schema_version", "artifact_id", "after_sequence", "watermark", "current_version", "last_sequence", "target_bytes", "events", "complete", "partial", "newer_events_available"}, deltaProperties)
+
+	return map[string]any{
+		"feedback_context":         context,
+		"feedback_thread":          thread,
+		"feedback_event":           event,
+		"feedback_comment_preview": preview,
+		"discussion_thread":        threadCard,
+		"feedback_summary":         summary,
+		"discussion_page":          discussionPage,
+		"delta_page":               deltaPage,
 	}
 }
 

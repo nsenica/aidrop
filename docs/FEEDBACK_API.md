@@ -26,6 +26,8 @@ Let `R` be `/api/v1/review/projects/{project}/artifacts/{artifact}`, `W` be
 | `GET R/threads/{thread}` | Public | One thread and its declared creator attribution; optional `revision_id` must match. |
 | `GET R/threads/{thread}/comments` | Public | Ascending surviving comment bodies and attribution; optional pagination. |
 | `GET R/threads/{thread}/events` | Public | Compact attributed events, including body-free deletion tombstones; optional pagination. |
+| `GET R/discussions` | Public | Compact source-free discovery snapshot with summary, ordered threads, state, origin context, reply counts, recent activity and up to two surviving attributed previews per thread. |
+| `GET R/events` | Public | Artifact-wide ordered delta pages through a fixed event watermark; continuation cursors preserve that watermark. |
 | `POST R/feedback` | Public | Create a thread and its first comment; returns `201`. The route records channel `rest`. |
 | `POST R/threads/{thread}/comments` | Public | Reply to the path-selected thread; returns `201`. The route records channel `rest`. |
 | `POST W/feedback` | Public | Same create contract as REST; records channel `web`. |
@@ -37,6 +39,13 @@ Resolve/reopen and comment deletion use the existing management bearer.
 Publication, update, artifact deletion and every `/mcp` operation continue to
 require that bearer.
 There are no reviewer roles, grants, invitation secrets or account system.
+
+The authenticated MCP endpoint also exposes `feedback_summary`,
+`feedback_discover`, `feedback_get_thread`, `feedback_deltas`,
+`feedback_create`, `feedback_reply` and `feedback_moderate`. These use the same
+feedback storage and validation as REST. A management bearer authorizes the MCP
+transport; declared author identity is still unverified, and every event's
+`submission_channel` is server-derived.
 
 ## Writes and anchors
 
@@ -125,7 +134,59 @@ comments list, while the event stream retains a body-free deletion tombstone.
 All surviving comments expose author ID, display name, declared kind/status and
 submission channel.
 
+`GET R/discussions` is the compact entry point for agents that have a public
+artifact link. It accepts `limit` (1–50, default 10), `target_bytes` (1,024–
+16,384, default 8,192) and `cursor`. Each whole thread record includes its
+retained revision and selection context, current state, creator attribution,
+surviving comment/reply counts, most recent attributed event, and at most two
+surviving attributed comment previews. It never includes artifact source or
+generated source-contribution spans. `preview_truncated` and
+`comments_next_cursor` point to the existing comments route when more comments
+remain. The response includes exact summary counts for the snapshot version,
+and `complete`/`partial` plus `next_cursor` for thread pagination. A feedback
+mutation between pages returns `409 restart_required`; restart at page one.
+
+Discussion pages target the requested serialized JSON size and never exceed
+16,384 bytes. A single whole record may exceed the target but still must fit the
+hard limit; records and UTF-8 comment bodies are never split. `GET R/events`
+accepts `after` (a canonical non-negative sequence, default 0), `limit` (1–50,
+default 50), `target_bytes` and `cursor`. The first page fixes the event
+watermark. Later pages keep it even if writers append events, and report
+`newer_events_available` so the next pull can start at the completed watermark.
+Only checkpoint `last_sequence` returned with delivered events. Delta events
+are sequence ordered, attributed and body-free. A create/reply omits the
+mutable `deleted` flag; a later body-free `delete_comment` event carries the
+deletion so a fixed-watermark page cannot change after a concurrent delete.
+
+Synchronization cursors use schema version 1 and encode a 58-byte tuple as 78
+unpadded base64url characters (maximum accepted input: 128 characters). They
+bind the artifact identity, endpoint/query settings and snapshot version or
+fixed delta watermark, plus the last delivered item. They have no clock expiry:
+discovery cursors require an unchanged snapshot, and delta cursors remain valid
+while the artifact identity and event sequence through the watermark remain
+available. Malformed or wrong-scope cursors return `400 invalid_cursor`; a
+changed snapshot, recreated artifact slug or missing committed sequence returns
+`409 restart_required`.
+
+The MCP feedback tools are visible through authenticated `tools/list`. Their
+schemas reject unknown fields; all return one structured payload, with a short
+text summary for summary/discovery/delta results. `feedback_summary` accepts an
+optional `revision_id`; `feedback_get_thread` accepts an optional revision ID
+that must match the thread. `feedback_discover` accepts
+the project and artifact slugs from `/p/{project}/{artifact}` and the same
+`limit`, `target_bytes` and `cursor` values. `feedback_deltas` accepts the same
+fixed-watermark parameters. `feedback_get_thread` returns one bounded source-
+free thread record. `feedback_create` and `feedback_reply` use the REST write
+fields plus project/artifact slugs. `feedback_moderate` resolves, reopens or
+deletes a comment with the existing management authorization and expected
+thread version. The `/mcp` HTTP request body remains subject to its MCP
+transport cap; feedback writes also enforce an 8,192-byte encoded input cap,
+4,096-byte UTF-8 comment cap and 2,048-byte encoded anchor cap.
+
 Errors use a JSON object with `code` and `message` fields.
+MCP tool errors return the same error codes in `structuredContent.error`; they
+also mark the MCP result as an error. MCP input-schema validation errors remain
+MCP errors and do not reach storage.
 
 ## Origin policy, limits and errors
 
@@ -150,14 +211,14 @@ not cap accumulated feedback or disk use.
 | Status and code | Meaning |
 | --- | --- |
 | `400 invalid_feedback`, `invalid_feedback_path`, `invalid_slug` | Request fields, typed anchor or path are invalid. |
-| `400 invalid_query`, `invalid_cursor` | Query is unsupported/malformed or cursor scope is wrong. |
+| `400 invalid_query`, `invalid_cursor` | Query is unsupported/malformed or cursor is malformed, bound to another scope, or not at a valid delivered sequence. |
 | `400 invalid_body` | Request body could not be read before the response deadline. |
 | `401 unauthorized` | Management moderation needs the existing bearer. |
 | `403 invalid_origin`, `invalid_preflight` | Origin or requested CORS method/header is not allowed. |
 | `404 feedback_unavailable` | Artifact, retained revision, thread or comment is unavailable. |
-| `409 idempotency_conflict`, `stale_version`, `state_conflict`, `stale_cursor` | Retry intent, expected thread version, state or snapshot cursor conflicts. |
+| `409 idempotency_conflict`, `stale_version`, `state_conflict`, `stale_cursor`, `restart_required` | Retry intent, expected thread version, state, legacy cursor or synchronization snapshot/history conflicts. |
 | `405 method_not_allowed` | HTTP method is not supported on the selected route. |
-| `413 payload_too_large`, `anchor_too_large` | Raw JSON or raw anchor value exceeds its byte limit. |
+| `413 payload_too_large`, `anchor_too_large`, `feedback_page_item_too_large` | Raw JSON/anchor input exceeds its byte limit or one whole synchronization item exceeds the 16 KiB hard response limit. |
 | `415 unsupported_media_type`, `unsupported_content_encoding` | Write does not use the published JSON transport. |
 | `422 stored_projection_unavailable` | Trusted projection validation is unavailable; this build has the AID-26.15 adapter. |
 | `429 feedback_overloaded` | Process-wide capacity is full; wait `Retry-After`. |

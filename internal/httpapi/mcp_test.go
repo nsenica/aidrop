@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -33,7 +34,11 @@ func TestMCPHTTPToolsShareRESTOperations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list MCP tools: %v", err)
 	}
-	wantTools := []string{"delete_artifact", "delete_project", "get_artifact", "list_artifacts", "list_projects", "publish_artifact", "read_artifact_file", "update_artifact"}
+	wantTools := []string{
+		"delete_artifact", "delete_project", "feedback_create", "feedback_deltas", "feedback_discover",
+		"feedback_get_thread", "feedback_moderate", "feedback_reply", "feedback_summary",
+		"get_artifact", "list_artifacts", "list_projects", "publish_artifact", "read_artifact_file", "update_artifact",
+	}
 	gotTools := make([]string, 0, len(tools.Tools))
 	for _, tool := range tools.Tools {
 		gotTools = append(gotTools, tool.Name)
@@ -222,6 +227,336 @@ func TestMCPHTTPToolsShareRESTOperations(t *testing.T) {
 	}
 }
 
+func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
+	const project, artifact = "mcp-feedback", "release-notes"
+	repository, err := storage.OpenV2(t.TempDir())
+	if err != nil {
+		t.Fatalf("open v2 repository: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := repository.Close(); err != nil {
+			t.Errorf("close v2 repository: %v", err)
+		}
+	})
+	handler := NewHandler(config.Config{BearerToken: mcpTestToken}, repository)
+	var envelopes []mcpFeedbackEnvelope
+	capture := func(requestBody, responseBody []byte) {
+		var request struct {
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(requestBody, &request) == nil && request.Method == "tools/call" {
+			envelopes = append(envelopes, mcpFeedbackEnvelope{
+				Tool: request.Params.Name, RequestBytes: len(requestBody), ResponseBytes: len(responseBody),
+				Response: append([]byte(nil), responseBody...),
+			})
+		}
+	}
+	session := connectTestMCPClientWithCapture(t, handler, "http://localhost/mcp", mcpTestToken, "", capture)
+	defer session.Close()
+
+	tools, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("list MCP tools: %v", err)
+	}
+	for _, name := range []string{"feedback_create", "feedback_discover"} {
+		found := false
+		for _, tool := range tools.Tools {
+			if tool.Name == name {
+				schema := nestedMap(t, tool.InputSchema)
+				if schema["additionalProperties"] != false {
+					t.Errorf("%s input schema does not reject unknown fields: %v", name, schema)
+				}
+				if name == "feedback_discover" {
+					properties := nestedMap(t, schema["properties"])
+					if nestedMap(t, properties["limit"])["maximum"] != float64(50) ||
+						nestedMap(t, properties["target_bytes"])["minimum"] != float64(1024) ||
+						nestedMap(t, properties["target_bytes"])["maximum"] != float64(16384) {
+						t.Errorf("feedback_discover input bounds are missing: %v", properties)
+					}
+				}
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("MCP tool %q was not registered", name)
+		}
+	}
+
+	invalidDiscovery := callMCPTool(t, session, "feedback_discover", map[string]any{
+		"project": project, "artifact": artifact, "unexpected": true,
+	})
+	if !invalidDiscovery.IsError {
+		t.Errorf("feedback_discover accepted an unknown input field: %+v", invalidDiscovery)
+	}
+	invalidLimit := callMCPTool(t, session, "feedback_discover", map[string]any{"project": project, "artifact": artifact, "limit": 51})
+	if !invalidLimit.IsError {
+		t.Errorf("feedback_discover accepted a limit above its schema maximum: %+v", invalidLimit)
+	}
+	invalidTarget := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "target_bytes": 1000})
+	if !invalidTarget.IsError {
+		t.Errorf("feedback_deltas accepted a target below its schema minimum: %+v", invalidTarget)
+	}
+
+	artifactPath := "/api/v1/projects/" + project + "/artifacts/" + artifact
+	createdArtifact := performRequest(handler, http.MethodPost, artifactPath, mcpTestToken, "text/html", []byte("<h1>Private release source</h1>"))
+	var metadata storage.Metadata
+	if createdArtifact.Code != http.StatusCreated || json.Unmarshal(createdArtifact.Body.Bytes(), &metadata) != nil {
+		t.Fatalf("publish feedback fixture: status=%d body=%s", createdArtifact.Code, createdArtifact.Body.String())
+	}
+	feedbackBase := "/api/v1/review/projects/" + project + "/artifacts/" + artifact
+	missingREST := performRequest(handler, http.MethodGet,
+		"/api/v1/review/projects/"+project+"/artifacts/not-published/summary", "", "", nil)
+	var missingRESTBody map[string]any
+	if missingREST.Code != http.StatusNotFound || json.Unmarshal(missingREST.Body.Bytes(), &missingRESTBody) != nil {
+		t.Fatalf("missing public feedback status=%d body=%s", missingREST.Code, missingREST.Body.String())
+	}
+	missingMCP := callMCPTool(t, session, "feedback_summary", map[string]any{"project": project, "artifact": "not-published"})
+	if !missingMCP.IsError || nestedMap(t, structuredMap(t, missingMCP)["error"])["code"] != missingRESTBody["code"] {
+		t.Fatalf("missing feedback error is not aligned: REST=%v MCP=%v", missingRESTBody, structuredMap(t, missingMCP))
+	}
+	createInput := map[string]any{
+		"project": project, "artifact": artifact,
+		"artifact_id": metadata.ArtifactID, "revision_id": metadata.RevisionID,
+		"operation_id": syncTestID(950), "anchor": map[string]any{"type": "revision_only", "unexpected": "reject"},
+		"body": "Please document the release date.", "author_id": "agent:release", "author_name": "Release Agent", "author_kind": "agent",
+	}
+	invalidAnchor := callMCPTool(t, session, "feedback_create", createInput)
+	if !invalidAnchor.IsError {
+		t.Errorf("feedback_create accepted an unknown nested anchor field: %+v", invalidAnchor)
+	}
+	createInput["anchor"] = map[string]any{"type": "revision_only"}
+	created := callMCPTool(t, session, "feedback_create", createInput)
+	createdData := structuredMap(t, created)
+	if created.IsError || createdData["ok"] != true {
+		t.Fatalf("feedback_create result=%+v structured=%v", created, createdData)
+	}
+	var createdFeedback storage.FeedbackResult
+	if err := json.Unmarshal(byteMustJSON(t, createdData["result"]), &createdFeedback); err != nil {
+		t.Fatalf("decode MCP-created feedback: %v", err)
+	}
+	if createdFeedback.ThreadID == "" || createdFeedback.SubmissionChannel != storage.FeedbackManagementMCP || createdFeedback.Body == nil {
+		t.Fatalf("MCP create attribution/result=%+v", createdFeedback)
+	}
+
+	reply := callMCPTool(t, session, "feedback_reply", map[string]any{
+		"project": project, "artifact": artifact,
+		"artifact_id": metadata.ArtifactID, "revision_id": metadata.RevisionID, "thread_id": createdFeedback.ThreadID,
+		"operation_id": syncTestID(951), "body": "The release date is 2026-12-16.",
+		"author_id": "human:reviewer", "author_name": "Release Agent", "author_kind": "human",
+	})
+	replyData := structuredMap(t, reply)
+	if reply.IsError || replyData["ok"] != true {
+		t.Fatalf("feedback_reply result=%+v structured=%v", reply, replyData)
+	}
+	var replyFeedback storage.FeedbackResult
+	if err := json.Unmarshal(byteMustJSON(t, replyData["result"]), &replyFeedback); err != nil {
+		t.Fatalf("decode MCP reply: %v", err)
+	}
+	if replyFeedback.SubmissionChannel != storage.FeedbackManagementMCP || replyFeedback.Action != storage.FeedbackReplied || replyFeedback.ThreadVersion != 2 {
+		t.Fatalf("MCP reply attribution/result=%+v", replyFeedback)
+	}
+
+	publicSummary := performRequest(handler, http.MethodGet, feedbackBase+"/summary", "", "", nil)
+	var restSummary feedbackSummaryResponse
+	if publicSummary.Code != http.StatusOK || json.Unmarshal(publicSummary.Body.Bytes(), &restSummary) != nil {
+		t.Fatalf("public summary status=%d body=%s", publicSummary.Code, publicSummary.Body.String())
+	}
+	mcpSummary := callMCPTool(t, session, "feedback_summary", map[string]any{"project": project, "artifact": artifact})
+	if mcpSummary.IsError {
+		t.Fatalf("feedback_summary failed: %+v", mcpSummary)
+	}
+	var summaryEnvelope struct {
+		Summary feedbackSummaryResponse `json:"summary"`
+	}
+	if err := json.Unmarshal(byteMustJSON(t, structuredMap(t, mcpSummary)), &summaryEnvelope); err != nil || summaryEnvelope.Summary != restSummary {
+		t.Fatalf("MCP summary=%+v REST summary=%+v err=%v", summaryEnvelope.Summary, restSummary, err)
+	}
+	filteredREST := performRequest(handler, http.MethodGet,
+		feedbackBase+"/summary?revision_id="+metadata.RevisionID, "", "", nil)
+	var filteredRESTSummary feedbackSummaryResponse
+	if filteredREST.Code != http.StatusOK || json.Unmarshal(filteredREST.Body.Bytes(), &filteredRESTSummary) != nil {
+		t.Fatalf("revision summary status=%d body=%s", filteredREST.Code, filteredREST.Body.String())
+	}
+	filteredMCP := callMCPTool(t, session, "feedback_summary", map[string]any{
+		"project": project, "artifact": artifact, "revision_id": metadata.RevisionID,
+	})
+	var filteredMCPEnvelope struct {
+		Summary feedbackSummaryResponse `json:"summary"`
+	}
+	if filteredMCP.IsError || json.Unmarshal(byteMustJSON(t, structuredMap(t, filteredMCP)), &filteredMCPEnvelope) != nil ||
+		filteredMCPEnvelope.Summary != filteredRESTSummary {
+		t.Fatalf("revision summary REST=%+v MCP=%+v", filteredRESTSummary, filteredMCPEnvelope.Summary)
+	}
+
+	publicDiscovery := performRequest(handler, http.MethodGet, feedbackBase+"/discussions", "", "", nil)
+	var restPage discussionPageResponse
+	if publicDiscovery.Code != http.StatusOK || json.Unmarshal(publicDiscovery.Body.Bytes(), &restPage) != nil {
+		t.Fatalf("public discovery status=%d body=%s", publicDiscovery.Code, publicDiscovery.Body.String())
+	}
+	mcpDiscovery := callMCPTool(t, session, "feedback_discover", map[string]any{"project": project, "artifact": artifact})
+	if mcpDiscovery.IsError {
+		t.Fatalf("feedback_discover failed: %+v", mcpDiscovery)
+	}
+	var mcpPage discussionPageResponse
+	if err := json.Unmarshal(byteMustJSON(t, structuredMap(t, mcpDiscovery)), &mcpPage); err != nil || !reflect.DeepEqual(mcpPage, restPage) {
+		t.Fatalf("MCP discovery=%+v REST discovery=%+v err=%v", mcpPage, restPage, err)
+	}
+	if strings.Contains(string(byteMustJSON(t, structuredMap(t, mcpDiscovery))), "Private release source") {
+		t.Fatal("MCP discovery disclosed artifact source")
+	}
+
+	getThread := callMCPTool(t, session, "feedback_get_thread", map[string]any{
+		"project": project, "artifact": artifact, "thread_id": createdFeedback.ThreadID, "revision_id": metadata.RevisionID,
+	})
+	var threadEnvelope struct {
+		Thread discussionThreadResponse `json:"thread"`
+	}
+	if getThread.IsError || json.Unmarshal(byteMustJSON(t, structuredMap(t, getThread)), &threadEnvelope) != nil ||
+		threadEnvelope.Thread.ReplyCount != 1 || len(threadEnvelope.Thread.Preview) != 2 {
+		t.Fatalf("feedback_get_thread result=%+v thread=%+v", getThread, threadEnvelope.Thread)
+	}
+	wrongRevision := callMCPTool(t, session, "feedback_get_thread", map[string]any{
+		"project": project, "artifact": artifact, "thread_id": createdFeedback.ThreadID, "revision_id": syncTestID(999),
+	})
+	if !wrongRevision.IsError || nestedMap(t, structuredMap(t, wrongRevision)["error"])["code"] != "feedback_unavailable" {
+		t.Fatalf("feedback_get_thread accepted or misreported a mismatched revision: %+v", wrongRevision)
+	}
+
+	resolve := callMCPTool(t, session, "feedback_moderate", map[string]any{
+		"project": project, "artifact": artifact, "artifact_id": metadata.ArtifactID, "revision_id": metadata.RevisionID,
+		"thread_id": createdFeedback.ThreadID, "operation_id": syncTestID(952), "action": "resolve", "expected_version": uint64(2),
+	})
+	if resolve.IsError {
+		t.Fatalf("resolve through MCP: %+v", resolve)
+	}
+	resolvedPull := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "after": uint64(0), "limit": 1})
+	resolvedPage := structuredMap(t, resolvedPull)
+	if resolvedPull.IsError || resolvedPage["watermark"] != float64(3) || resolvedPage["next_cursor"] == "" {
+		t.Fatalf("first MCP fixed-watermark page=%+v", resolvedPull)
+	}
+
+	reopen := callMCPTool(t, session, "feedback_moderate", map[string]any{
+		"project": project, "artifact": artifact, "artifact_id": metadata.ArtifactID, "revision_id": metadata.RevisionID,
+		"thread_id": createdFeedback.ThreadID, "operation_id": syncTestID(953), "action": "reopen", "expected_version": uint64(3),
+	})
+	if reopen.IsError {
+		t.Fatalf("reopen through MCP: %+v", reopen)
+	}
+	cursor := resolvedPage["next_cursor"].(string)
+	continued := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "limit": 1, "cursor": cursor})
+	continuedData := structuredMap(t, continued)
+	if continued.IsError || continuedData["watermark"] != float64(3) || continuedData["newer_events_available"] != true {
+		t.Fatalf("MCP delta continuation changed fixed watermark: %+v", continued)
+	}
+	pageEvents := continuedData["events"].([]any)
+	for _, value := range pageEvents {
+		event := nestedMap(t, value)
+		if _, present := event["body"]; present {
+			t.Fatalf("MCP delta exposed comment body: %+v", event)
+		}
+		if event["action"] == string(storage.FeedbackReopened) {
+			t.Fatalf("concurrent MCP append entered the fixed watermark: %+v", event)
+		}
+	}
+	finalFixedPage := callMCPTool(t, session, "feedback_deltas", map[string]any{
+		"project": project, "artifact": artifact, "limit": 1, "cursor": continuedData["next_cursor"],
+	})
+	finalFixedData := structuredMap(t, finalFixedPage)
+	if finalFixedPage.IsError || finalFixedData["watermark"] != float64(3) || finalFixedData["complete"] != true || finalFixedData["newer_events_available"] != true {
+		t.Fatalf("final fixed-watermark MCP page=%+v", finalFixedPage)
+	}
+	finalFixedEvents := finalFixedData["events"].([]any)
+	if len(finalFixedEvents) != 1 || nestedMap(t, finalFixedEvents[0])["action"] != string(storage.FeedbackResolved) {
+		t.Fatalf("final fixed-watermark page did not deliver the resolve event: %+v", finalFixedEvents)
+	}
+
+	deleteComment := callMCPTool(t, session, "feedback_moderate", map[string]any{
+		"project": project, "artifact": artifact, "artifact_id": metadata.ArtifactID, "revision_id": metadata.RevisionID,
+		"thread_id": createdFeedback.ThreadID, "comment_id": createdFeedback.CommentID, "operation_id": syncTestID(954),
+		"action": "delete_comment", "expected_version": uint64(4),
+	})
+	if deleteComment.IsError {
+		t.Fatalf("delete comment through MCP: %+v", deleteComment)
+	}
+	nextDelta := callMCPTool(t, session, "feedback_deltas", map[string]any{"project": project, "artifact": artifact, "after": uint64(3)})
+	nextData := structuredMap(t, nextDelta)
+	if nextDelta.IsError || nextData["watermark"] != float64(5) {
+		t.Fatalf("next MCP delta pull=%+v", nextDelta)
+	}
+	nextEvents := nextData["events"].([]any)
+	if len(nextEvents) != 2 || nestedMap(t, nextEvents[0])["action"] != string(storage.FeedbackReopened) ||
+		nestedMap(t, nextEvents[1])["action"] != string(storage.FeedbackCommentDeleted) {
+		t.Fatalf("MCP next pull omitted reopen or deletion tombstone: %+v", nextEvents)
+	}
+	for _, value := range nextEvents {
+		if _, present := nestedMap(t, value)["body"]; present {
+			t.Fatalf("MCP delta exposed comment body: %+v", value)
+		}
+	}
+
+	comments := performRequest(handler, http.MethodGet, feedbackBase+"/threads/"+createdFeedback.ThreadID+"/comments", "", "", nil)
+	var commentPage struct {
+		Comments []storage.FeedbackResult `json:"comments"`
+	}
+	if comments.Code != http.StatusOK || json.Unmarshal(comments.Body.Bytes(), &commentPage) != nil || len(commentPage.Comments) != 1 ||
+		commentPage.Comments[0].Body == nil || *commentPage.Comments[0].Body != "The release date is 2026-12-16." ||
+		commentPage.Comments[0].SubmissionChannel != storage.FeedbackManagementMCP {
+		t.Fatalf("public comments after MCP deletion status=%d page=%+v body=%s", comments.Code, commentPage, comments.Body.String())
+	}
+	var envelopeBytes, maximumEnvelope, failures, continuations int
+	for _, item := range envelopes {
+		envelopeBytes += item.ResponseBytes
+		if item.ResponseBytes > maximumEnvelope {
+			maximumEnvelope = item.ResponseBytes
+		}
+		var response struct {
+			Result struct {
+				IsError           bool           `json:"isError"`
+				StructuredContent map[string]any `json:"structuredContent"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(item.Response, &response); err != nil {
+			t.Errorf("decode captured MCP %s response envelope: %v", item.Tool, err)
+			continue
+		}
+		if response.Result.IsError || response.Result.StructuredContent["ok"] == false {
+			failures++
+		}
+		if next, ok := response.Result.StructuredContent["next_cursor"].(string); ok && next != "" {
+			continuations++
+		}
+	}
+	if len(envelopes) == 0 || failures < 3 || continuations < 2 {
+		t.Fatalf("MCP transcript did not capture expected envelopes/failures/continuations: calls=%d failures=%d continuations=%d", len(envelopes), failures, continuations)
+	}
+	t.Logf("MCP feedback transcript: calls=%d full_response_envelope_bytes=%d max_envelope_bytes=%d failures=%d cursor_continuations=%d model=none tokenizer=none token_claims=none",
+		len(envelopes), envelopeBytes, maximumEnvelope, failures, continuations)
+}
+
+func TestMCPFeedbackRawArgumentsRejectAmbiguousAndOversizedJSON(t *testing.T) {
+	duplicate := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{"project":"alpha","project":"beta","artifact":"notes"}`)}}
+	if err := validateMCPRawFeedbackArguments(duplicate, false); err == nil {
+		t.Fatal("MCP feedback accepted duplicate JSON object keys")
+	}
+	withNull := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{"project":"alpha","artifact":null}`)}}
+	if err := validateMCPRawFeedbackArguments(withNull, false); err == nil {
+		t.Fatal("MCP feedback accepted a null JSON value")
+	}
+	oversized := append([]byte(`{"project":"alpha","artifact":"notes"}`), bytes.Repeat([]byte(" "), feedbackRawBodyLimit)...)
+	tooLarge := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(oversized)}}
+	if err := validateMCPRawFeedbackArguments(tooLarge, false); err == nil {
+		t.Fatal("MCP feedback accepted arguments larger than the published byte limit")
+	}
+	largeAnchorValue := `{"type":"revision_only","padding":"` + strings.Repeat("x", feedbackAnchorLimit) + `"}`
+	largeAnchor := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Arguments: json.RawMessage(`{"anchor":` + largeAnchorValue + `}`)}}
+	if err := validateMCPRawFeedbackArguments(largeAnchor, true); err == nil {
+		t.Fatal("MCP feedback accepted an anchor above the published raw byte limit")
+	}
+}
+
 func TestMCPHTTPRequiresBearerAndRejectsInvalidOrigin(t *testing.T) {
 	handler, _ := newTestService(t, mcpTestToken)
 	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
@@ -234,6 +569,17 @@ func TestMCPHTTPRequiresBearerAndRejectsInvalidOrigin(t *testing.T) {
 	response := serveMCPTestRequest(handler, request)
 	if response.Code != http.StatusUnauthorized {
 		t.Fatalf("missing bearer token status=%d, want %d", response.Code, http.StatusUnauthorized)
+	}
+
+	callBody := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feedback_summary","arguments":{"project":"private","artifact":"artifact"}}}`)
+	request, err = http.NewRequest(http.MethodPost, "http://localhost/mcp", bytes.NewReader(callBody))
+	if err != nil {
+		t.Fatalf("create unauthenticated tool-call request: %v", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	if response := serveMCPTestRequest(handler, request); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated tools/call status=%d, want %d", response.Code, http.StatusUnauthorized)
 	}
 
 	request, err = http.NewRequest(http.MethodPost, "http://localhost/mcp", bytes.NewReader(body))
@@ -456,11 +802,15 @@ func byteMustJSON(t *testing.T, value any) []byte {
 }
 
 func connectTestMCPClient(t *testing.T, handler http.Handler, endpoint, token, origin string) *mcp.ClientSession {
+	return connectTestMCPClientWithCapture(t, handler, endpoint, token, origin, nil)
+}
+
+func connectTestMCPClientWithCapture(t *testing.T, handler http.Handler, endpoint, token, origin string, capture func(requestBody, responseBody []byte)) *mcp.ClientSession {
 	t.Helper()
 	client := mcp.NewClient(&mcp.Implementation{Name: "aidrop-test", Version: "1.0.0"}, nil)
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:             endpoint,
-		HTTPClient:           &http.Client{Transport: inProcessRoundTripper{handler: handler, token: token, origin: origin}},
+		HTTPClient:           &http.Client{Transport: inProcessRoundTripper{handler: handler, token: token, origin: origin, capture: capture}},
 		DisableStandaloneSSE: true,
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -476,6 +826,7 @@ type inProcessRoundTripper struct {
 	handler http.Handler
 	token   string
 	origin  string
+	capture func(requestBody, responseBody []byte)
 }
 
 func (b inProcessRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -485,9 +836,24 @@ func (b inProcessRoundTripper) RoundTrip(request *http.Request) (*http.Response,
 	if b.origin != "" {
 		clone.Header.Set("Origin", b.origin)
 	}
+	var requestBody []byte
+	if b.capture != nil && clone.Body != nil {
+		requestBody, _ = io.ReadAll(clone.Body)
+		_ = clone.Body.Close()
+		clone.Body = io.NopCloser(bytes.NewReader(requestBody))
+	}
 	response := httptest.NewRecorder()
 	b.handler.ServeHTTP(response, clone)
+	if b.capture != nil {
+		b.capture(requestBody, response.Body.Bytes())
+	}
 	return response.Result(), nil
+}
+
+type mcpFeedbackEnvelope struct {
+	Tool                        string
+	RequestBytes, ResponseBytes int
+	Response                    []byte
 }
 
 func serveMCPTestRequest(handler http.Handler, request *http.Request) *httptest.ResponseRecorder {

@@ -59,6 +59,7 @@ func newMCPHTTPHandler(s *server) http.Handler {
 	implementation := &mcp.Implementation{Name: "aidrop", Version: "1.0.0"}
 	server := mcp.NewServer(implementation, nil)
 	registerMCPTools(server, s.repository)
+	registerFeedbackMCPTools(server, s)
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		Stateless:                    true,
 		JSONResponse:                 true,
