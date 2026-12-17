@@ -634,23 +634,29 @@ test('departing HTML and replayed selection traffic cannot become Markdown conte
   await page.locator('#comment-body').fill('Existing HTML draft.');
   const htmlFrame = page.frameLocator('#artifact-frame');
   await expect(htmlFrame.getByRole('heading', { name: 'Outgoing HTML' })).toBeVisible();
+  const departingFrame = await page.locator('#artifact-frame').elementHandle();
+  const departingWindow = await departingFrame.evaluateHandle(element => element.contentWindow);
   await htmlFrame.getByRole('link', { name: 'Open Markdown' }).click();
   await expect(page.locator('#navigation-suggestion')).toBeVisible();
-  await page.getByRole('button', { name: 'Open linked artifact' }).click();
-  await entered.promise;
-  await expect(page.locator('#review-shell')).toHaveAttribute('data-format', 'text/markdown');
-  await expect(htmlFrame.getByRole('heading', { name: 'Outgoing HTML' })).toBeVisible();
-  await htmlFrame.locator('body').evaluate(() => {
-    parent.postMessage({type: 'aidrop-review-selection-begin'}, '*');
-    parent.postMessage({type: 'aidrop-review-selection-unavailable', reason: 'multi_block'}, '*');
-    parent.postMessage({type: 'aidrop-review-selection', anchor: {type: 'markdown_source', markdown_source: {
-      version: 'markdown-source-v1', start_byte: 0, end_byte: 7, quote: 'Current',
-    }}}, '*');
-  });
-  await page.waitForTimeout(100);
-  await expect(page.locator('#selection-suggestion')).toBeHidden();
-  await expect(page.locator('#comment-body')).toHaveValue('Existing HTML draft.');
-  held.resolve();
+  try {
+    await page.getByRole('button', { name: 'Open linked artifact' }).click();
+    await entered.promise;
+    await expect(page.locator('#review-shell')).toHaveAttribute('data-format', 'text/markdown');
+    expect(await departingFrame.evaluate(element => element.isConnected)).toBe(false);
+    // Simulate delivery of a queued message from the retired browsing context.
+    await page.evaluate(source => {
+      window.dispatchEvent(new MessageEvent('message', {
+        source, data: {type: 'aidrop-review-navigation', href: '/p/review-shell/stale-suggestion/'},
+      }));
+    }, departingWindow);
+    await expect(page.locator('#navigation-suggestion')).toBeHidden();
+    await expect(page.locator('#selection-suggestion')).toBeHidden();
+    await expect(page.locator('#comment-body')).toHaveValue('Existing HTML draft.');
+  } finally {
+    held.resolve();
+    await departingWindow.dispose();
+    await departingFrame.dispose();
+  }
   const frame = page.frameLocator('#artifact-frame');
   await expect(frame.getByRole('article', { name: 'Rendered Markdown' })).toContainText('Current Markdown passage.');
   await dragMarkdown(page, frame, 'Current Markdown passage.', 'Current Markdown passage.');
@@ -1543,7 +1549,9 @@ test('same-frame, outside-namespace, stale and replayed hints cannot change auth
   expect(await draftPresentation(page)).toEqual(savedPresentation);
   expect(await feedbackSnapshot(request, 'origin-boundary', site.revision_id)).toEqual(savedBefore);
   expect(attempts).toEqual([savedRequest]);
-  await expect.poll(() => child.url()).toContain(`${revision('origin-other', other.revision_id)}/content/`);
+  const linkedChild = page.frameLocator('#artifact-frame');
+  await expect(linkedChild.getByRole('heading', { name: 'Other R1' })).toBeVisible();
+  expect(await linkedChild.locator('body').evaluate(() => location.pathname)).toBe(revision('origin-other', other.revision_id) + '/content/');
 
   const stale = {
     type: 'aidrop-review-selection',
@@ -1551,7 +1559,7 @@ test('same-frame, outside-namespace, stale and replayed hints cannot change auth
     revision_id: site.revision_id,
     artifact_id: site.artifact_id,
   };
-  await child.evaluate(message => parent.postMessage(message, '*'), stale);
+  await linkedChild.locator('body').evaluate((_, message) => parent.postMessage(message, '*'), stale);
   await expect(page.locator('#selection-suggestion')).toBeHidden();
   await expect(page.locator('#quote-input')).toBeEmpty();
   expect(await draftPresentation(page)).toEqual(savedPresentation);
@@ -1559,7 +1567,7 @@ test('same-frame, outside-namespace, stale and replayed hints cannot change auth
   expect(attempts).toEqual([savedRequest]);
 
   await page.waitForTimeout(100);
-  await child.evaluate(message => parent.postMessage(message, '*'), stale);
+  await linkedChild.locator('body').evaluate((_, message) => parent.postMessage(message, '*'), stale);
   await expect(page.locator('#selection-suggestion')).toBeHidden();
   expect(await draftPresentation(page)).toEqual(savedPresentation);
   expect(await feedbackSnapshot(request, 'origin-boundary', site.revision_id)).toEqual(savedBefore);
@@ -2458,6 +2466,103 @@ test('P15 a linked artifact retires the previous artifact’s update announcemen
   await expect(announcement).toBeEmpty();
 });
 
+test('P15 Back from a draft revision detaches the origin preview while the linked artifact loads', async ({ page, request }) => {
+  const origin = 'p15-history-preview-origin';
+  const linked = 'p15-history-preview-linked';
+  const a = await publish(request, origin, 'POST', {
+    'index.html': `<h1>Browse origin</h1><a href="${latest(linked)}">Linked artifact</a>`,
+  });
+  const b = await publish(request, linked, 'POST', reviewSite('linked artifact'));
+  const aPath = revision(origin, a.revision_id);
+  const bPath = revision(linked, b.revision_id);
+  const preview = page.frameLocator('#artifact-frame');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const body = page.getByRole('textbox', { name: 'Comment', exact: true });
+
+  await page.goto(aPath + '/preview/');
+  await button('Comments').click();
+  await button('Comment on this revision').click();
+  await body.fill('Keep the original draft');
+  await preview.getByRole('link', { name: 'Linked artifact' }).click();
+  await button('Open linked artifact').click();
+  await expect(preview.getByRole('heading', { name: 'Browse linked artifact' })).toBeVisible();
+  await button('Open draft revision').click();
+  await expect(page).toHaveURL(aPath + '/preview/');
+  const originHeading = preview.getByRole('heading', { name: 'Browse origin' });
+  await expect(originHeading).toBeVisible();
+
+  const entered = deferred();
+  const release = deferred();
+  await page.route(bPath + '/content/', async route => {
+    entered.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  const departingFrame = await page.locator('#artifact-frame').elementHandle();
+  try {
+    await page.goBack();
+    await entered.promise;
+    await expect(page).toHaveURL(latest(linked));
+    await expect(page.locator('#viewed-revision')).toHaveText(`Viewing revision ${b.revision_id}`);
+    await expect(page.locator('#revision-link')).toHaveAttribute('href', bPath + '/preview/');
+    expect(await departingFrame.evaluate(element => element.isConnected)).toBe(false);
+    await expect(body).toHaveValue('Keep the original draft');
+    await expect(page.locator('#draft-origin')).toContainText(a.revision_id);
+  } finally {
+    release.resolve();
+    await departingFrame.dispose();
+  }
+  await expect(preview.getByRole('heading', { name: 'Browse linked artifact' })).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL(aPath + '/preview/');
+  await expect(originHeading).toBeVisible();
+  await expect(body).toHaveValue('Keep the original draft');
+});
+
+test('P15 a stable link to the same artifact detaches R1 while the R2 preview loads', async ({ page, request }) => {
+  const artifact = 'p15-linked-preview-revision';
+  const r1 = await publish(request, artifact, 'POST', {
+    'index.html': `<h1>Browse R1</h1><a href="${latest(artifact)}">Stable artifact link</a>`,
+  });
+  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const r2Path = revision(artifact, r2.revision_id);
+  const entered = deferred();
+  const release = deferred();
+  await page.route(r2Path + '/content/', async route => {
+    entered.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  const preview = page.frameLocator('#artifact-frame');
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.goto(revision(artifact, r1.revision_id) + '/preview/');
+  await button('Comments').click();
+  await preview.getByRole('link', { name: 'Stable artifact link' }).click();
+  const departingFrame = await page.locator('#artifact-frame').elementHandle();
+  try {
+    await button('Open linked artifact').click();
+    await entered.promise;
+    await expect(page.locator('#viewed-revision')).toHaveText(`Viewing revision ${r2.revision_id}`);
+    await expect(page.locator('#revision-link')).toHaveAttribute('href', r2Path + '/preview/');
+    expect(await departingFrame.evaluate(element => element.isConnected)).toBe(false);
+  } finally {
+    release.resolve();
+    await departingFrame.dispose();
+  }
+  const heading = preview.getByRole('heading', { name: 'Browse R2' });
+  await expect(heading).toBeVisible();
+  await page.getByRole('textbox', { name: 'Unverified quote' }).fill(await heading.innerText());
+  await button('Review quote and destination').click();
+  await button('Confirm context').click();
+  await expect(page.locator('#draft-origin')).toContainText(r2.revision_id);
+  await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Feedback on the displayed preview');
+  await button('Send').click();
+  await expect(page.locator('#feedback-status')).toContainText(`Comment sent to ${project}/${artifact} · ${r2.revision_id}`);
+  const saved = await feedbackSnapshot(request, artifact, r2.revision_id);
+  expect(saved.threads[0].thread.context.anchor).toMatchObject({ type: 'live_hint', live_hint: { quote: 'Browse R2' } });
+  expect((await feedbackSnapshot(request, artifact, r1.revision_id)).threads).toHaveLength(0);
+});
+
 for (const listFirst of [true, false]) {
   test(`P15 reconciles discussion row and detail with the old page arriving ${listFirst ? 'first' : 'last'}`, async ({ page, request }) => {
     const artifact = `p15-discussion-page-${listFirst ? 'first' : 'last'}`;
@@ -2534,40 +2639,54 @@ for (const listFirst of [true, false]) {
   });
 }
 
-test('P15 restores file choices without replacing a pending saved selection', async ({ page, request }) => {
-  const artifact = 'p15-restored-file-choices';
-  const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
-  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
-  const r1Path = revision(artifact, r1.revision_id) + '/preview/';
-  const button = name => page.getByRole('button', { name, exact: true });
-  const source = page.getByRole('textbox', { name: 'Read-only stored text from index.html' });
-  const savedText = page.locator('#selection-quote');
-  await page.goto(r1Path);
-  await button('Comments').click();
-  await page.getByText('Choose saved text', { exact: true }).press('Enter');
-  await expect(source).toContainText('Browse R1');
-  await source.press('Control+Home');
-  await page.keyboard.press('Shift+End');
-  await expect(savedText).toHaveText('Browse R1');
-  await button('Open latest revision').click();
-  await button('Keep work and switch').click();
-  await expect(page).toHaveURL(revision(artifact, r2.revision_id) + '/preview/');
-  await page.goBack();
-  await expect(page).toHaveURL(r1Path);
-  await expect(page.locator('#stored-source')).toHaveJSProperty('open', true);
-  await expect(savedText).toHaveText('Browse R1');
-  await button('Confirm context').click();
-  await expect(page.locator('#draft-origin')).toContainText(r1.revision_id);
-  await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Feedback from restored saved text');
-  await button('Send').click();
-  await expect(page.locator('#feedback-status')).toContainText(`Comment sent to ${project}/${artifact} · ${r1.revision_id}`);
-  const saved = await feedbackSnapshot(request, artifact, r1.revision_id);
-  expect(saved.threads[0].thread.context.anchor.stored_projection.quote).toBe('Browse R1');
+for (const returnToDiscussion of [false, true]) {
+  test(`P15 restores file choices without replacing a pending saved selection on ${returnToDiscussion ? 'discussion return' : 'Back'}`, async ({ page, request }) => {
+    const artifact = `p15-restored-file-choices-${returnToDiscussion ? 'discussion' : 'back'}`;
+    const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+    const original = returnToDiscussion
+      ? await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 3400, 'Return to this discussion')
+      : null;
+    const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+    const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+    const button = name => page.getByRole('button', { name, exact: true });
+    const source = page.getByRole('textbox', { name: 'Read-only stored text from index.html' });
+    const savedText = page.locator('#selection-quote');
+    await page.goto(r1Path);
+    await button('Comments').click();
+    if (original) await page.locator(`[data-thread-id="${original.thread_id}"]`).click();
+    await page.getByText('Choose saved text', { exact: true }).press('Enter');
+    await expect(source).toContainText('Browse R1');
+    await source.press('Control+Home');
+    await page.keyboard.press('Shift+End');
+    await expect(savedText).toHaveText('Browse R1');
+    if (original) await page.locator('#close-panel').click();
+    await button('Open latest revision').click();
+    await button('Keep work and switch').click();
+    await expect(page).toHaveURL(revision(artifact, r2.revision_id) + '/preview/');
+    if (original) {
+      await expect(page.locator('#comments-panel')).toBeHidden();
+      await button('Return to discussion').click();
+      await expect(page.getByText('Return to this discussion')).toBeVisible();
+    } else {
+      await page.goBack();
+    }
+    await expect(page).toHaveURL(r1Path);
+    await expect(page.locator('#stored-source')).toHaveJSProperty('open', true);
+    await expect(savedText).toHaveText('Browse R1');
+    await expect(page.locator('#source-file option[value="index.html"]')).toHaveCount(1);
+    await button('Confirm context').click();
+    await expect(page.locator('#draft-origin')).toContainText(r1.revision_id);
+    await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Feedback from restored saved text');
+    await button('Send').click();
+    await expect(page.locator('#feedback-status')).toContainText(`Comment sent to ${project}/${artifact} · ${r1.revision_id}`);
+    const saved = await feedbackSnapshot(request, artifact, r1.revision_id);
+    const sent = saved.threads.find(item => item.thread.context.anchor.type === 'stored_projection');
+    expect(sent.thread.context.anchor.stored_projection.quote).toBe('Browse R1');
 
-  await expect(page.locator('#source-file option[value="index.html"]')).toHaveCount(1);
-  await button('Load stored text').click();
-  await expect(source).toContainText('Browse R1');
-});
+    await button('Load stored text').click();
+    await expect(source).toContainText('Browse R1');
+  });
+}
 
 test('P15 the URL and base warning follows the loaded format through browser history', async ({ page, request }) => {
   const artifact = 'p15-revision-format';

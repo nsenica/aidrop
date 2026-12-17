@@ -188,13 +188,13 @@
     panel.hidden = false;
     workspace.classList.add("panel-open");
     toggle.setAttribute("aria-expanded", "true");
+    if (sourceDetails && state.context.format !== "text/markdown") loadProjectionFiles();
   }
 
   function openPanel() {
     showPanel();
     document.getElementById("close-panel").focus();
     refreshFeedback();
-    if (sourceDetails && state.context.format !== "text/markdown") loadProjectionFiles();
   }
 
   function closePanel() {
@@ -1065,7 +1065,7 @@
         renderDrafts();
       }
       history.pushState({reviewShell: true, context: {...next}}, "", target.path);
-      applyContext(next, !!target.expected);
+      applyContext(next);
       if (target.thread && (!wasEditing || returnFocus)) {
         showPanel();
         openThread(target.thread, {focusHeading: returnFocus, revalidate: true});
@@ -1161,7 +1161,7 @@
     });
   }
 
-  function applyContext(next, replacePreview = false) {
+  function applyContext(next) {
     const previous = state.context;
     const previousKey = quoteKey(previous);
     const pending = state.pendingSelection;
@@ -1199,8 +1199,8 @@
       contentURL.hash = `aidrop-review-selection-${state.markdownSelectionToken}`;
     }
     shell.dataset.selectionToken = state.markdownSelectionToken;
-    if (replacePreview) {
-      // The departing document must not remain visible under the newly selected revision.
+    if (!sameRevision(previous, next)) {
+      // Remove the departing document before showing controls for the destination.
       const departingFrame = frame;
       frame = departingFrame.cloneNode(false);
       frame.src = contentURL.href;
@@ -1264,7 +1264,7 @@
       }
       return;
     }
-    applyContext(next, next.artifactId === state.context.artifactId && !sameRevision(next, state.context));
+    applyContext(next);
     setStatus(`Showing ${formatRevision(state.context)}. Existing drafts retain their original revision.`);
     refreshFeedback();
   });

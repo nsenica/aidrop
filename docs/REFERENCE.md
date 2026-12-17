@@ -203,9 +203,11 @@ the originating revision and captured attribution at Send and can reopen the
 draft's revision. Kept drafts, manually supplied quotes, and selected saved passages
 remain in memory in this viewer tab. A pending native Markdown selection
 requires confirmation before departure to become a draft. Switches open the
-target revision's start page. A nested site path or embedded form state may be
-unavailable there. The shell uses the revision's own start page and does not
-carry the publisher frame's reported location forward.
+target revision's start page. When an in-shell link, revision switch, or browser
+history entry changes the viewed revision, the shell removes the departing
+preview while the destination loads. A nested site path or embedded form state
+may be unavailable there. The shell uses the revision's own start page and does
+not carry the publisher frame's reported location forward.
 
 The shell can also list retained HTML files and display the selected file's
 service-generated stored text. Its UI shows that file path, digest, mapping
@@ -214,7 +216,8 @@ The text appears in a read-only text pane that supports mouse and keyboard
 selection within one supported text block.
 Keyboard focus navigation preserves a pending source selection so the reviewer
 can reach trusted confirmation without reselecting it. Returning to a revision
-restores its pending saved passage while keeping the file chooser usable.
+restores its pending saved passage while keeping the file chooser usable,
+including when Return to discussion reopens Comments.
 Changing or reloading the stored file, or completing an unsupported replacement
 selection even when the pointer leaves the text pane, clears an unconfirmed
 stored-text suggestion. An unsupported Markdown replacement likewise retires
