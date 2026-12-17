@@ -2208,6 +2208,221 @@ test('revision switching preserves work on stale and missing responses and disca
   expect((await feedbackSnapshot(request, artifact, first.revision_id)).summary.comment_count).toBe(1);
 });
 
+for (const entry of ['latest', 'discussion', 'draft']) {
+  test(`P15 cancels a held pinned preview from ${entry} after observing deletion or replacement`, async ({ page, request }) => {
+    const artifact = `p15-departed-${entry}`;
+    const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+    const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+    const target = entry === 'latest' ? r2 : r1;
+    const origin = entry === 'latest' ? r1 : r2;
+    const previewPath = record => revision(artifact, record.revision_id) + '/preview/';
+    const button = name => page.getByRole('button', { name, exact: true });
+    const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+    const announcement = page.locator('#revision-announcement');
+    const held = deferred();
+    const release = deferred();
+    const discarded = 'Keep this draft when the requested revision is gone.';
+
+    await page.clock.install();
+    if (entry !== 'latest') {
+      const thread = await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 3000, 'Original R1 discussion');
+      await page.goto(previewPath(r1));
+      await button('Comments').click();
+      await page.locator(`[data-thread-id="${thread.thread_id}"]`).click();
+      await button('Comment on this revision').click();
+      await composer.fill('Draft kept on R1.');
+      await expect(button('Open latest revision')).toBeVisible();
+      await button('Open latest revision').click();
+      await button('Keep work and switch').click();
+      await expect(page).toHaveURL(previewPath(r2));
+    } else {
+      await page.goto(previewPath(r1));
+      await button('Comments').click();
+    }
+    if (entry !== 'draft') {
+      await button('Comment on this revision').click();
+      await composer.fill(discarded);
+    }
+    await page.route(previewPath(target), async route => {
+      const response = await route.fetch();
+      held.resolve(response.status());
+      await release.promise;
+      await route.fulfill({ response }).catch(() => {});
+    });
+    try {
+      const action = { latest: 'Open latest revision', discussion: 'Return to discussion', draft: 'Open draft revision' };
+      await button(action[entry]).click();
+      if (entry !== 'draft') await button('Discard unsent work and switch').click();
+      expect(await held.promise).toBe(200);
+      expect((await request.delete(management(artifact), { headers: { authorization: `Bearer ${token}` } })).status()).toBe(204);
+      if (entry === 'discussion') {
+        const replacement = await publish(request, artifact, 'POST', reviewSite('Replacement'));
+        expect(replacement.artifact_id).not.toBe(r1.artifact_id);
+      }
+      await page.clock.fastForward(67_000);
+      await expect(page.locator('#latest-revision')).toContainText(entry === 'discussion' ? 'This artifact was replaced' : 'artifact unavailable');
+      release.resolve();
+      await expect(announcement).toContainText('Use the stable latest link to rediscover it.');
+      await expect(page).toHaveURL(previewPath(origin));
+      await expect(page.locator('#revision-link')).toHaveAttribute('href', previewPath(origin));
+      await expect(composer).toHaveValue(entry === 'draft' ? 'Draft kept on R1.' : discarded);
+      await expect(page.locator('.draft-button')).toHaveCount(entry === 'discussion' ? 2 : 1);
+      await expect(page.frameLocator('#artifact-frame').getByRole('heading', { name: entry === 'latest' ? 'Browse R1' : 'Browse R2' })).toBeVisible();
+      await expect(page.locator('#latest-link')).toHaveAttribute('href', latest(artifact));
+    } finally {
+      release.resolve();
+    }
+  });
+}
+
+test('P15 editing a quote during a held preview keeps the whole edit at its origin', async ({ page, request }) => {
+  const artifact = 'p15-quote-resumed';
+  const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+  const r2Path = revision(artifact, r2.revision_id) + '/preview/';
+  const held = deferred();
+  const release = deferred();
+  const button = name => page.getByRole('button', { name, exact: true });
+  const quote = page.getByLabel('Unverified quote', { exact: true });
+  await page.goto(r1Path);
+  await button('Comments').click();
+  await quote.fill('Initial R1 quote');
+  await page.route(r2Path, async route => {
+    const response = await route.fetch();
+    held.resolve(response.status());
+    await release.promise;
+    await route.fulfill({ response }).catch(() => {});
+  });
+  const previewSettled = deferred();
+  for (const event of ['requestfailed', 'requestfinished']) {
+    page.on(event, outgoing => {
+      if (new URL(outgoing.url()).pathname === r2Path) previewSettled.resolve();
+    });
+  }
+  try {
+    await button('Open latest revision').click();
+    await button('Keep work and switch').click();
+    expect(await held.promise).toBe(200);
+    await quote.fill('edited R1 prefix');
+    release.resolve();
+    await previewSettled.promise;
+    await page.keyboard.type(' and suffix');
+    await expect(page.locator('#revision-announcement')).toContainText('Revision switch canceled');
+    await expect(page).toHaveURL(r1Path);
+    await expect(quote).toBeFocused();
+    await expect(quote).toHaveValue('edited R1 prefix and suffix');
+    await button('Review quote and destination').click();
+    await expect(page.locator('#selection-quote')).toHaveText('edited R1 prefix and suffix');
+    await button('Confirm context').click();
+    await expect(page.locator('#draft-origin')).toContainText(r1.revision_id);
+    await expect(page.locator('#draft-origin')).toContainText('edited R1 prefix and suffix');
+  } finally {
+    release.resolve();
+  }
+});
+
+test('P15 return revalidates a paged discussion and ignores detail superseded by another selection', async ({ page, request }) => {
+  const artifact = 'p15-discussion-return';
+  const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+  const sibling = await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 3100, 'Different R1 discussion');
+  for (let i = 1; i < 50; i++) {
+    await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 3100 + i, `Earlier discussion ${i}`);
+  }
+  const original = await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 3150, 'Original paged R1 discussion');
+  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+  const r2Path = revision(artifact, r2.revision_id) + '/preview/';
+  const button = name => page.getByRole('button', { name, exact: true });
+  const row = thread => page.locator(`[data-thread-id="${thread.thread_id}"]`);
+  const title = page.locator('#thread-title');
+  const detail = `/api/v1/review/projects/${project}/artifacts/${artifact}/threads/${original.thread_id}?revision_id=${r1.revision_id}`;
+
+  async function moderate(action, version, state) {
+    const response = await request.patch(`${management(artifact)}/feedback/threads/${original.thread_id}`, {
+      headers: { authorization: `Bearer ${token}` },
+      data: {
+        artifact_id: r1.artifact_id, revision_id: r1.revision_id,
+        operation_id: (3200 + version).toString(16).padStart(32, '0'),
+        action, expected_version: version,
+      },
+    });
+    expect(response.status()).toBe(200);
+    expect((await response.json()).state).toBe(state);
+  }
+
+  await page.goto(r1Path);
+  await button('Comments').click();
+  await expect(page.locator('#more-threads')).toBeVisible();
+  await expect(row(original)).toHaveCount(0);
+  await page.locator('#more-threads').click();
+  await row(original).click();
+  await expect(page.getByText('Original paged R1 discussion')).toBeVisible();
+  await button('Open latest revision').click();
+  await expect(page).toHaveURL(r2Path);
+  await moderate('resolve', 1, 'resolved');
+  await button('Return to discussion').click();
+  await expect(title).toHaveText('Revision comment · resolved');
+  await expect(title).toBeFocused();
+  await expect(page.getByText('Original paged R1 discussion')).toBeVisible();
+  await expect(page.locator('#more-threads')).toBeVisible();
+  await expect(row(original)).toHaveCount(0);
+
+  await button('Open latest revision').click();
+  await expect(page).toHaveURL(r2Path);
+  await moderate('reopen', 2, 'open');
+  await button('Return to discussion').click();
+  await expect(title).toHaveText('Revision comment · open');
+  await expect(page.getByText('Original paged R1 discussion')).toBeVisible();
+
+  await moderate('resolve', 3, 'resolved');
+  const held = deferred();
+  const release = deferred();
+  await page.route(detail, async route => {
+    const response = await route.fetch();
+    held.resolve(response.status());
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await button('Return to discussion').click();
+    expect(await held.promise).toBe(200);
+    await row(sibling).click();
+    await expect(page.getByText('Different R1 discussion')).toBeVisible();
+    const response = page.waitForResponse(item => item.url().endsWith(detail));
+    release.resolve();
+    expect(await (await response).finished()).toBeNull();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(title).toHaveText('Revision comment · open');
+    await expect(page.getByText('Different R1 discussion')).toBeVisible();
+    await expect(page.getByText('Original paged R1 discussion')).toHaveCount(0);
+    await expect(row(sibling)).toBeFocused();
+    await button('Reply').click();
+    await expect(page.locator('#draft-origin')).toContainText(`Reply to ${sibling.thread_id.slice(0, 12)}`);
+  } finally {
+    release.resolve();
+  }
+});
+
+test('P15 the URL and base warning follows the loaded format through browser history', async ({ page, request }) => {
+  const artifact = 'p15-revision-format';
+  const r1 = await publishMarkdown(request, artifact, '# Markdown R1');
+  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+  const r2Path = revision(artifact, r2.revision_id) + '/preview/';
+  const warning = page.locator('.revision-notice');
+  await page.goto(r1Path);
+  await expect(warning).toBeHidden();
+  await page.getByRole('button', { name: 'Open latest revision', exact: true }).click();
+  await expect(page).toHaveURL(r2Path);
+  await expect(warning).toBeVisible();
+  await expect(warning).toContainText('Relative site URLs stay in this revision.');
+  await expect(warning).toContainText('HTML base URLs are disabled.');
+  await page.goBack();
+  await expect(page).toHaveURL(r1Path);
+  await expect(warning).toBeHidden();
+});
+
 test('a late metadata snapshot cannot present an older revision as newer', async ({ page, request }) => {
   const artifact = 'p15-stale-observation';
   const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));

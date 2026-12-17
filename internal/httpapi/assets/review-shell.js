@@ -18,6 +18,9 @@
   const threadList = document.getElementById("thread-list");
   const threadDetail = document.getElementById("thread-detail");
   const commentList = document.getElementById("comment-list");
+  const threadTitle = document.getElementById("thread-title");
+  const threadContext = document.getElementById("thread-context");
+  const threadProvenance = document.getElementById("thread-provenance");
   const moreThreads = document.getElementById("more-threads");
   const moreComments = document.getElementById("more-comments");
   const revisionComment = document.getElementById("revision-comment");
@@ -39,6 +42,7 @@
   const quoteEntry = document.getElementById("quote-entry");
   const quoteInput = document.getElementById("quote-input");
   const quoteError = document.getElementById("quote-error");
+  const revisionNotice = document.getElementById("revision-notice");
   const viewedRevision = document.getElementById("viewed-revision");
   const latestRevision = document.getElementById("latest-revision");
   const latestLink = document.getElementById("latest-link");
@@ -227,6 +231,7 @@
   const revisionID = /^[a-f0-9]{32}$/;
   const stablePath = context => `/p/${encodeURIComponent(context.project)}/${encodeURIComponent(context.artifact)}/`;
   const pinnedPath = (context, id) => `/_aidrop/revisions/${encodeURIComponent(context.project)}/${encodeURIComponent(context.artifact)}/${id}/preview/`;
+  const unavailableRevision = "This artifact is unavailable. Use the stable latest link to rediscover it.";
 
   const focusInterval = 15_000;
   const checkTimeout = 5_000;
@@ -345,15 +350,20 @@
     } catch (_) {
       if (observation !== latest) return;
       observation.failed = true;
-      observation.missing = response?.status === 404;
+      if (response?.status === 404) observation.missing = true;
       if (observation.missing) observation.etag = "";
       const now = Date.now();
       const delay = failureDelays[Math.min(observation.failures++, failureDelays.length - 1)];
       observation.due = now + Math.max(delay, retryAfterDelay(response?.headers.get("Retry-After"), now));
       observation.backoffUntil = observation.due;
       renderRevision();
-      announceRevision(observation.replaced ? "This artifact was replaced. Rediscover it with the stable latest link." :
-        "The latest revision could not be checked. The viewed revision is unchanged.");
+      if ((observation.replaced || observation.missing) && navigation?.target.expected?.artifactId === artifactId) {
+        cancelRevisionNavigation();
+        announceRevision(`${unavailableRevision} Still viewing revision ${state.context.revisionId}.`);
+      } else {
+        announceRevision(observation.replaced ? "This artifact was replaced. Rediscover it with the stable latest link." :
+          observation.missing ? unavailableRevision : "The latest revision could not be checked. The viewed revision is unchanged.");
+      }
     } finally {
       clearTimeout(timeout);
       metadataRequest = null;
@@ -408,7 +418,15 @@
     quoteError.textContent = quoteInput.value ? quoteProblem(quoteInput.value) : "";
   }
 
+  function keepEditingQuote() {
+    if (!navigation) return;
+    cancelRevisionNavigation();
+    announceRevision(`Revision switch canceled. Your quote stays on revision ${state.context.revisionId}.`);
+  }
+
+  quoteInput.addEventListener("compositionstart", keepEditingQuote);
   quoteInput.addEventListener("input", () => {
+    keepEditingQuote();
     state.quoteInputs.set(quoteKey(state.context), quoteInput.value);
     quoteError.textContent = quoteInput.value ? quoteProblem(quoteInput.value) : "";
     if (state.pendingSelection.anchor?.type === "live_hint") setPendingSelection({status: "idle"});
@@ -525,21 +543,14 @@
     };
   }
 
-  async function openThread(thread, keepSentReplies = false, focusHeading = false) {
-    state.selectedThread = thread;
+  async function openThread(thread, {keepSentReplies = false, focusHeading = false, revalidate = false} = {}) {
+    state.selectedThread = revalidate ? null : thread;
     const selected = {...state.context};
     state.discussions.set(selected.artifactId, {context: selected, thread});
     renderRevision();
     const generation = ++state.commentGeneration;
     state.commentRequest = null;
     moreComments.disabled = false;
-    document.getElementById("thread-title").textContent = `${threadLabel(thread)} · ${thread.state}`;
-    const anchor = thread.context?.anchor;
-    const quote = anchor?.live_hint?.quote ?? anchor?.stored_projection?.quote ?? anchor?.markdown_source?.quote ?? anchor?.markdown_rendered?.quote ?? "";
-    const contextText = document.getElementById("thread-context");
-    contextText.hidden = !quote;
-    contextText.textContent = quote;
-    document.getElementById("thread-provenance").textContent = `${threadLabel(thread)} · ${thread.revision_id || state.context.revisionId} · ${anchor?.type === "stored_projection" ? "Validated retained source; active page unverified" : anchor?.type === "live_hint" ? "Unverified quote; active page unverified" : "Pinned revision"}`;
     threadDetail.hidden = false;
     if (keepSentReplies) {
       for (const item of commentList.querySelectorAll(":scope > :not([data-just-sent])")) item.remove();
@@ -548,7 +559,38 @@
     }
     state.commentCursor = null;
     moreComments.hidden = true;
-    if (focusHeading) document.getElementById("thread-title").focus();
+    if (revalidate) {
+      threadTitle.textContent = "Loading discussion…";
+      threadContext.hidden = true;
+      threadProvenance.textContent = "";
+      replyButton.disabled = true;
+      if (focusHeading) threadTitle.focus();
+      const current = () => generation === state.commentGeneration && sameRevision(selected, state.context);
+      try {
+        const url = `${restBase(selected)}/threads/${encodeURIComponent(thread.thread_id)}?revision_id=${encodeURIComponent(selected.revisionId)}`;
+        const detail = await readJSON(url);
+        if (!current()) return;
+        const fresh = detail?.thread;
+        if (fresh?.thread_id !== thread.thread_id || fresh.revision_id !== selected.revisionId) {
+          throw new Error("The returned discussion did not match the selected revision.");
+        }
+        thread = fresh;
+        state.selectedThread = fresh;
+        state.discussions.set(selected.artifactId, {context: selected, thread: fresh});
+      } catch (error) {
+        if (!current()) return;
+        threadTitle.textContent = "Discussion unavailable";
+        threadProvenance.textContent = `${error.message} Choose Return to discussion to retry.`;
+        return;
+      }
+    }
+    threadTitle.textContent = `${threadLabel(thread)} · ${thread.state}`;
+    const anchor = thread.context?.anchor;
+    const quote = anchor?.live_hint?.quote ?? anchor?.stored_projection?.quote ?? anchor?.markdown_source?.quote ?? anchor?.markdown_rendered?.quote ?? "";
+    threadContext.hidden = !quote;
+    threadContext.textContent = quote;
+    threadProvenance.textContent = `${threadLabel(thread)} · ${thread.revision_id} · ${anchor?.type === "stored_projection" ? "Validated retained source; active page unverified" : anchor?.type === "live_hint" ? "Unverified quote; active page unverified" : "Pinned revision"}`;
+    replyButton.disabled = false;
     await loadCommentsPage(thread, selected, generation);
   }
 
@@ -570,7 +612,7 @@
     } catch (error) {
       if (state.commentRequest !== request || generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
       if (cursor && error.code === "stale_cursor") {
-        openThread(thread, true);
+        openThread(thread, {keepSentReplies: true});
         return;
       }
       const message = document.createElement("p");
@@ -957,6 +999,10 @@
 
   async function navigate(target, discard = false) {
     const start = state.context;
+    if (target.expected?.artifactId === start.artifactId && (latest?.replaced || latest?.missing)) {
+      announceRevision(`${unavailableRevision} Still viewing revision ${start.revisionId}.`);
+      return;
+    }
     const work = discard ? departureWork() : null;
     const draftSnapshots = work?.drafts.map(draft => ({draft, body: draft.body, operationId: draft.operationId}));
     const request = {controller: new AbortController(), target};
@@ -965,8 +1011,7 @@
     try {
       const next = await fetchContext(target.path, request.controller.signal);
       if (navigation !== request || state.context !== start) return;
-      if (target.expected && (!sameRevision(next, target.expected) || next.revisionURL !== target.path ||
-          (latest?.replaced && target.latest))) {
+      if (target.expected && (!sameRevision(next, target.expected) || next.revisionURL !== target.path)) {
         throw new Error("The selected revision no longer matches this artifact. Use the stable latest link to rediscover it.");
       }
       if (!target.expected && stablePath(next) !== target.path) throw new Error("The linked artifact did not match the requested destination.");
@@ -990,7 +1035,7 @@
       applyContext(next, !!target.expected);
       if (target.thread && (!wasEditing || returnFocus)) {
         showPanel();
-        openThread(target.thread, false, returnFocus);
+        openThread(target.thread, {focusHeading: returnFocus, revalidate: true});
       } else if (returnFocus && target.expected) {
         viewedRevision.focus();
       }
@@ -1006,10 +1051,10 @@
     }
   }
 
-  function openPinned(context, id, trigger, thread = null, isLatest = false) {
+  function openPinned(context, id, trigger, thread = null) {
     if (!revisionID.test(id)) return;
     const expected = {...context, revisionId: id};
-    beginRevisionSwitch({path: pinnedPath(context, id), expected, trigger, thread, latest: isLatest});
+    beginRevisionSwitch({path: pinnedPath(context, id), expected, trigger, thread});
   }
 
   function openDiscussion({context, thread}, trigger) {
@@ -1017,7 +1062,7 @@
       cancelRevisionNavigation();
       const wasHidden = panel.hidden;
       showPanel();
-      openThread(thread, false, true);
+      openThread(thread, {focusHeading: true, revalidate: true});
       if (wasHidden) refreshFeedback();
       return;
     }
@@ -1025,7 +1070,7 @@
   }
 
   latestButton?.addEventListener("click", () => {
-    if (latestButton.getAttribute("aria-disabled") !== "true") openPinned(state.context, latest.id, latestButton, null, true);
+    if (latestButton.getAttribute("aria-disabled") !== "true") openPinned(state.context, latest.id, latestButton);
   });
   returnDiscussion?.addEventListener("click", () => {
     const discussion = state.discussions.get(state.context.artifactId);
@@ -1110,6 +1155,8 @@
     shell.dataset.format = next.format;
     shell.dataset.contentUrl = next.contentURL;
     shell.dataset.revisionUrl = next.revisionURL;
+    revisionNotice.hidden = next.format === "text/markdown";
+    revisionNotice.firstElementChild.hidden = next.format !== "application/zip";
     frame.title = `${next.artifact} published content`;
     frame.dataset.contentUrl = next.contentURL;
     const contentURL = new URL(next.contentURL, location.href);

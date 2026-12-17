@@ -161,7 +161,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
       <p id="navigation-label" class="muted"></p>
       <div class="form-actions"><button id="open-linked-artifact" type="button">Open linked artifact</button><button id="dismiss-navigation" type="button">Dismiss</button></div>
     </section>
-    {{if and (ne .Format "text/markdown") (not .Legacy)}}<p class="revision-notice">{{if .ZIP}}Relative site URLs stay in this revision. {{end}}root-relative or absolute URLs can leave this revision. HTML base URLs are disabled.</p>{{end}}
+    <p id="revision-notice" class="revision-notice" {{if or .Legacy (eq .Format "text/markdown")}}hidden{{end}}><span {{if not .ZIP}}hidden{{end}}>Relative site URLs stay in this revision. </span>root-relative or absolute URLs can leave this revision. HTML base URLs are disabled.</p>
     <div class="workspace">
       <section class="preview" aria-label="Published content">
         <iframe id="artifact-frame" name="artifact-frame" src="{{.FrameURL}}" data-content-url="{{.ContentURL}}" title="{{.Artifact}} published content" sandbox="{{if .Legacy}}allow-scripts allow-top-navigation-by-user-activation{{else}}allow-scripts{{end}}" referrerpolicy="no-referrer"></iframe>
@@ -212,7 +212,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         </section>
         <section id="draft-list-section" class="panel-section" hidden><h2>Saved in this page</h2><div id="draft-list" class="draft-list"></div></section>
         <section id="thread-section" class="panel-section"><h2 id="thread-list-title">Comments on this revision</h2><button id="all-discussions" type="button" aria-pressed="false">Include other revisions</button><div id="thread-list" class="thread-list"></div><button id="more-threads" type="button" hidden>Load more threads</button></section>
-        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title" tabindex="-1">Thread</h2><p id="thread-provenance" class="muted"></p><blockquote id="thread-context" class="suggestion" hidden></blockquote><div id="comment-list" class="comments-list"></div><button id="more-comments" type="button" hidden>Load more replies</button><button id="reply-thread" type="button">Reply</button></section>
+        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title" tabindex="-1" aria-live="polite" aria-atomic="true">Thread</h2><p id="thread-provenance" class="muted"></p><blockquote id="thread-context" class="suggestion" hidden></blockquote><div id="comment-list" class="comments-list"></div><button id="more-comments" type="button" hidden>Load more replies</button><button id="reply-thread" type="button">Reply</button></section>
         <details id="stored-source" class="panel-section" {{if or .Legacy (eq .Format "text/markdown")}}hidden{{end}}>
           <summary>Choose saved text</summary>
           <p class="muted">Service-generated text from the independently chosen file and this pinned revision. It describes stored source, not the live page.</p>

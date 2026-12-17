@@ -184,16 +184,20 @@ latest alias has advanced since then.
 **Include other revisions** deliberately broadens the thread list to
 retained revisions of this artifact. Open a thread to load its original
 revision. **Return to discussion** reopens the most recently viewed discussion
-for this artifact after a switch. **Open sent discussion** can take you to the
-thread confirmed by a completed send. Availability of a new version says
-nothing about whether a particular comment was addressed. Sending a reply
-leaves the thread's resolution state as it was.
+for this artifact after a switch and checks its current state by thread ID.
+**Open sent discussion** can take you to the thread confirmed by a completed
+send. Availability of a new version says nothing about whether a particular
+comment was addressed. Sending a reply leaves the thread's resolution state
+as it was.
 
 An in-shell revision switch with work on the departing revision offers stay,
 finish, copy, keep while switching, or discard after a successful switch.
-Pending and uncertain sends must be kept. The composer shows the originating
-revision and captured attribution at Send and can reopen the draft's
-revision. Kept drafts, manually supplied quotes, and selected saved passages
+Editing a quote during loading cancels the switch and keeps the editor on its
+originating revision. If a latest check observes deletion or replacement during
+loading, the shell keeps the current view and work and offers the stable link
+for rediscovery. Pending and uncertain sends must be kept. The composer shows
+the originating revision and captured attribution at Send and can reopen the
+draft's revision. Kept drafts, manually supplied quotes, and selected saved passages
 remain in memory in this viewer tab. A pending native Markdown selection
 requires confirmation before departure to become a draft. Switches open the
 target revision's start page. A nested site path or embedded form state may be
