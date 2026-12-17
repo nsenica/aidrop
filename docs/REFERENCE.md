@@ -514,7 +514,7 @@ The endpoint provides these tools over the same repository operations as REST:
 | `delete_project` | Delete a project after exact slug confirmation |
 | `feedback_summary` | Read source-free feedback counts for an artifact |
 | `feedback_discover` | List compact attributed discussions with bounded previews, snapshot continuation and a completed-snapshot delta handoff cursor |
-| `feedback_get_thread` | Read one compact, source-free discussion record |
+| `feedback_get_thread` | Read one source-free discussion with exact saved origin, bounded previews and REST comments continuation |
 | `feedback_deltas` | Pull attributed body-free events through a fixed watermark and return an artifact-bound checkpoint after completion |
 | `feedback_create` | Create public feedback through the authenticated management MCP channel |
 | `feedback_reply` | Reply to public feedback through the authenticated management MCP channel |

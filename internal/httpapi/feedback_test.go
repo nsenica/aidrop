@@ -78,11 +78,13 @@ func TestFeedbackSourceFreeScansHonorCancellation(t *testing.T) {
 		t.Fatalf("canceled discovery returned partial data: page=%+v body=%s", page, body)
 	}
 	deltaParams := deltaQuery{limit: 10, targetBytes: discussionTargetBytes}
-	delta, body, err := buildFeedbackDeltaPage(ctx, view, revision.ArtifactID, 0, view.Version(), deltaParams,
-		discussionScope(discussionCursorDelta, deltaParams.limit, deltaParams.targetBytes))
-	assertTimeout(err)
-	if len(delta.Events) != 0 || delta.NextCursor != "" || delta.CheckpointCursor != "" || len(body) != 0 {
-		t.Fatalf("canceled delta returned partial data or a cursor: page=%+v body=%s", delta, body)
+	for _, after := range []uint64{0, view.Version()} {
+		delta, body, err := buildFeedbackDeltaPage(ctx, view, revision.ArtifactID, after, view.Version(), deltaParams,
+			discussionScope(discussionCursorDelta, deltaParams.limit, deltaParams.targetBytes))
+		assertTimeout(err)
+		if len(delta.Events) != 0 || delta.NextCursor != "" || delta.CheckpointCursor != "" || len(body) != 0 {
+			t.Fatalf("canceled delta returned partial data or a cursor: page=%+v body=%s", delta, body)
+		}
 	}
 	thread, err := buildDiscussionThread(ctx, view, revision.ArtifactID, created.ThreadID)
 	assertTimeout(err)

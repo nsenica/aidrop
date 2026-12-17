@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -1779,7 +1780,7 @@ func buildFeedbackSchema() map[string]any {
 	queryDeltaLimit := map[string]any{"type": "string", "pattern": "^(?:[1-9]|[1-4][0-9]|50)$", "default": "50", "description": "canonical decimal count of whole events, 1–50"}
 	queryTargetBytes := map[string]any{"type": "string", "pattern": "^(?:10(?:2[4-9]|[3-9][0-9])|1[1-9][0-9]{2}|[2-9][0-9]{3}|1[0-5][0-9]{3}|16(?:[0-2][0-9]{2}|3[0-7][0-9]|38[0-4]))$", "default": "8192", "description": "canonical decimal serialized-byte target, 1024–16384; a single whole item may exceed the target but never the hard page limit"}
 	queryCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url cursor; current v2 responses are 91 characters"}
-	syncCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": discussionCursorMax, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url synchronization cursor; v1 responses are 78 characters"}
+	syncCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": discussionCursorMax, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url synchronization cursor; v2 responses are 78 characters"}
 	return map[string]any{
 		"$schema":        "https://json-schema.org/draft/2020-12/schema",
 		"schema_version": 1,
@@ -1854,7 +1855,7 @@ func buildFeedbackSchema() map[string]any {
 					"thread_id":        map[string]any{"oneOf": []any{id, map[string]any{"const": ""}}},
 					"limit":            map[string]any{"type": "integer", "minimum": 1, "maximum": feedbackPageMax},
 					"snapshot_version": map[string]any{"type": "integer", "minimum": 1},
-					"last_sequence":    map[string]any{"type": "integer", "minimum": 1},
+					"last_sequence":    map[string]any{"type": "integer", "minimum": 0, "description": "last delivered sequence; zero is allowed only for a comments continuation before its first item"},
 				},
 			),
 			"binding": []string{"view", "artifact_id", "revision_id filter", "thread_id", "effective limit", "snapshot_version", "last_sequence"},
@@ -1988,7 +1989,7 @@ func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {
 		"state":       map[string]any{"type": "string", "enum": []string{string(storage.FeedbackStateOpen), string(storage.FeedbackStateResolved)}},
 		"version":     integer(),
 	})
-	eventProperties := map[string]any{
+	activityProperties := map[string]any{
 		"sequence":       integer(),
 		"thread_id":      id,
 		"action":         map[string]any{"type": "string", "enum": []string{string(storage.FeedbackCreated), string(storage.FeedbackReplied), string(storage.FeedbackResolved), string(storage.FeedbackReopened), string(storage.FeedbackCommentDeleted)}},
@@ -1996,16 +1997,19 @@ func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {
 		"thread_version": integer(),
 		"artifact_id":    id,
 		"revision_id":    id,
-		"context":        context,
+		"comment_id":     id,
 	}
 	for key, value := range attribution {
-		eventProperties[key] = value
+		activityProperties[key] = value
 	}
-	eventProperties["comment_id"] = id
-	event := object([]string{
-		"sequence", "thread_id", "action", "state", "thread_version", "artifact_id", "revision_id", "context",
+	activityRequired := []string{
+		"sequence", "thread_id", "action", "state", "thread_version", "artifact_id", "revision_id",
 		"author_id", "author_name", "author_kind", "identity_status", "submission_channel",
-	}, eventProperties)
+	}
+	activity := object(activityRequired, activityProperties)
+	eventProperties := maps.Clone(activityProperties)
+	eventProperties["context"] = context
+	event := object(append(activityRequired, "context"), eventProperties)
 	preview := object([]string{"thread_id", "comment_id", "revision_id", "sequence", "body", "attribution"}, map[string]any{
 		"thread_id": id, "comment_id": id, "revision_id": id, "sequence": integer(),
 		"body":        map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "x-maxUtf8Bytes": 4096},
@@ -2014,7 +2018,7 @@ func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {
 	threadCardProperties := map[string]any{
 		"thread": thread, "created_by": attributionSchema,
 		"comment_count": count, "reply_count": count,
-		"recent_activity":      event,
+		"recent_activity":      map[string]any{"$ref": "#/$defs/discussion_activity"},
 		"preview":              map[string]any{"type": "array", "items": preview, "maxItems": discussionPreviewMax},
 		"preview_truncated":    map[string]any{"type": "boolean"},
 		"comments_next_cursor": map[string]any{"type": "string", "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$"},
@@ -2060,6 +2064,7 @@ func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {
 		"feedback_thread":          thread,
 		"feedback_event":           event,
 		"feedback_comment_preview": preview,
+		"discussion_activity":      activity,
 		"discussion_thread":        threadCard,
 		"feedback_summary":         summary,
 		"discussion_page":          discussionPage,

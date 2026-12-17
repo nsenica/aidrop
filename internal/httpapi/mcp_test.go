@@ -424,7 +424,14 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 	if escapedCreate.Code != http.StatusCreated || json.Unmarshal(escapedCreate.Body.Bytes(), &escapedResult) != nil {
 		t.Fatalf("create escaped legal comment status=%d body=%s", escapedCreate.Code, escapedCreate.Body.String())
 	}
-	escapedREST := performRequest(handler, http.MethodGet, feedbackBase+"/discussions?target_bytes=16384", "", "", nil)
+	const discoveryQuery = "?target_bytes=16384"
+	prefixREST := performRequest(handler, http.MethodGet, feedbackBase+"/discussions"+discoveryQuery, "", "", nil)
+	var prefixPage discussionPageResponse
+	if prefixREST.Code != http.StatusOK || json.Unmarshal(prefixREST.Body.Bytes(), &prefixPage) != nil ||
+		len(prefixPage.Threads) != 1 || len(prefixPage.Threads[0].Preview) == 0 || prefixPage.NextCursor == "" || prefixPage.EventsCursor != "" {
+		t.Fatalf("discovery did not preserve the first thread and previews before the oversized card: %s", prefixREST.Body.String())
+	}
+	escapedREST := performRequest(handler, http.MethodGet, feedbackBase+"/discussions"+discoveryQuery+"&cursor="+prefixPage.NextCursor, "", "", nil)
 	var escapedRESTPage discussionPageResponse
 	if escapedREST.Code != http.StatusOK || len(escapedREST.Body.Bytes()) > discussionPageHardLimit ||
 		json.Unmarshal(escapedREST.Body.Bytes(), &escapedRESTPage) != nil {
@@ -456,7 +463,7 @@ func TestMCPFeedbackToolsShareRESTAndBoundInputs(t *testing.T) {
 		t.Fatalf("escaped comment continuation status=%d body=%s", continuedComments.Code, continuedComments.Body.String())
 	}
 	escapedMCP := callMCPTool(t, session, "feedback_discover", map[string]any{
-		"project": project, "artifact": artifact, "target_bytes": discussionPageHardLimit,
+		"project": project, "artifact": artifact, "target_bytes": discussionPageHardLimit, "cursor": prefixPage.NextCursor,
 	})
 	var escapedMCPPage discussionPageResponse
 	if escapedMCP.IsError || json.Unmarshal(byteMustJSON(t, structuredMap(t, escapedMCP)), &escapedMCPPage) != nil ||

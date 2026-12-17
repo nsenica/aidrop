@@ -138,23 +138,29 @@ submission channel.
 artifact link. It accepts `limit` (1–50, default 10), `target_bytes` (1,024–
 16,384, default 8,192) and `cursor`. Each whole thread record includes its
 retained revision and selection context, current state, creator attribution,
-surviving comment/reply counts, most recent attributed event, and at most two
-surviving attributed comment previews. It never includes artifact source or
-generated source-contribution spans. `preview_truncated` and
-`comments_next_cursor` point to the existing comments route when more comments
-remain. When serialized previews would make a record exceed the 16 KiB hard
-limit, the response omits whole preview comments in order, preserves the thread
-and its attribution, and resumes the comments route after the last preview
-actually delivered. If no preview fits, the comments cursor starts before the
-first comment. The response includes exact summary counts for the snapshot
-version, and `complete`/`partial` plus `next_cursor` for thread pagination. A
+surviving comment/reply counts, recent activity and at most two surviving
+attributed comment previews. The exact saved origin is in `thread.context`.
+`recent_activity` carries the artifact, revision, thread and applicable comment
+IDs, sequence, action, state, thread version and actor attribution. The record
+excludes artifact source and generated source-contribution spans.
+
+The page preserves previews on the threads that fit within the requested size.
+If the first thread and its previews exceed the hard limit, the page keeps the
+thread and drops whole previews from the end until it fits. When comments
+remain, `preview_truncated` is true and `comments_next_cursor` resumes
+`GET R/threads/{thread}/comments?cursor=...` at the default limit of 50, after
+the last preview delivered. A cursor with sequence zero starts before the first
+comment. The response includes exact summary counts for the snapshot version,
+and `complete`/`partial` plus `next_cursor` for thread pagination. A
 complete snapshot also returns `events_cursor`, bound to its artifact identity
 and exact watermark. A feedback mutation between pages returns
 `409 restart_required`; restart at page one.
 
 Discussion pages target the requested serialized JSON size and never exceed
-16,384 bytes. A single whole record may exceed the target but still must fit the
-hard limit; records and UTF-8 comment bodies are never split. `GET R/events`
+16,384 bytes in the REST body or MCP structured payload. MCP framing and its
+short text summary add wire bytes. A single whole record may exceed the target
+within that hard limit. The paged comments route has its own limit and returns
+whole UTF-8 comment bodies. `GET R/events`
 accepts `after=0` for an initial pull, or an artifact-bound `cursor` from a
 completed snapshot/delta pull, plus `limit` (1–50, default 50) and
 `target_bytes`. Nonzero raw `after` values return `400
@@ -196,11 +202,13 @@ optional `revision_id`; `feedback_get_thread` accepts an optional revision ID
 that must match the thread. `feedback_discover` accepts
 the project and artifact slugs from `/p/{project}/{artifact}` and the same
 `limit`, `target_bytes` and `cursor` values. `feedback_deltas` accepts the same
-fixed-watermark parameters. `feedback_get_thread` returns one bounded source-
-free thread record. `feedback_create` and `feedback_reply` use the REST write
-fields plus project/artifact slugs. `feedback_moderate` resolves, reopens or
-deletes a comment with the existing management authorization and expected
-thread version. The `/mcp` HTTP request body remains subject to its MCP
+fixed-watermark parameters. `feedback_get_thread` returns one source-free thread
+record with the same saved origin, compact activity and whole-preview fitting
+under its 16 KiB structured payload cap. It uses the same REST comments
+continuation for exact surviving bodies. `feedback_create` and `feedback_reply`
+use the REST write fields plus project/artifact slugs. `feedback_moderate`
+resolves or reopens threads and deletes comments with the existing management
+authorization and expected thread version. The `/mcp` HTTP request body remains subject to its MCP
 transport cap; feedback writes also enforce an 8,192-byte encoded input cap,
 4,096-byte UTF-8 comment cap and 2,048-byte encoded anchor cap.
 

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,11 +12,14 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"aidrop/internal/config"
 	"aidrop/internal/storage"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestFeedbackDiscussionSnapshotAndFixedWatermarkDeltas(t *testing.T) {
@@ -438,6 +442,13 @@ func TestFeedbackDiscoveryBlindSingleCallIsSourceFreeAndBounded(t *testing.T) {
 		t.Fatalf("schema does not publish typed synchronization responses: discussions=%v deltas=%v", discussionOperation, deltaOperation)
 	}
 	definitions := nestedMap(t, advertisedSchema["$defs"])
+	activity := nestedMap(t, definitions["discussion_activity"])
+	activityProperties := nestedMap(t, activity["properties"])
+	cardProperties := nestedMap(t, nestedMap(t, definitions["discussion_thread"])["properties"])
+	if nestedMap(t, cardProperties["recent_activity"])["$ref"] != "#/$defs/discussion_activity" ||
+		activity["additionalProperties"] != false || activityProperties["context"] != nil || activityProperties["submission_channel"] == nil {
+		t.Fatalf("typed discussion activity should expose attribution and share its card's context: %v", activity)
+	}
 	deltaResponse := nestedMap(t, definitions["delta_page"])
 	deltaProperties := nestedMap(t, deltaResponse["properties"])
 	eventArray := nestedMap(t, deltaProperties["events"])
@@ -484,6 +495,172 @@ func TestFeedbackDiscoveryBlindSingleCallIsSourceFreeAndBounded(t *testing.T) {
 		t.Fatalf("discovery leaked source or exceeded the ordinary short-pull target: %d bytes %s", len(body), body)
 	}
 	t.Logf("blind discovery transcript: model=none tokenizer=none token_claims=none schema_response_bytes=%d discovery_calls=1 discovery_response_bytes=%d elapsed_ms=%d", len(schemaBody), len(body), time.Since(started).Milliseconds())
+}
+
+func TestFeedbackDiscoveryTraversesMaximalEscapedOrigin(t *testing.T) {
+	const project, artifact = "escaped-origin", "review"
+	for _, tc := range []struct {
+		name, quote, body string
+		wantPreview       bool
+	}{
+		{"escaped-short", strings.Repeat("&", 2003), "revise heading — 日本語 🧪", true},
+		{"escaped-max-body", strings.Repeat("&", 2003), strings.Repeat(">", 4096), false},
+		{"plain-control", strings.Repeat("x", 2003), strings.Repeat(">", 4096), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, _ := newFeedbackTestService(t)
+			service := httptest.NewServer(handler)
+			defer service.Close()
+			client := service.Client()
+			var lastMCPResponseBytes atomic.Int64
+			mcpClient := mcp.NewClient(&mcp.Implementation{Name: "aidrop-discovery-test", Version: "1.0.0"}, nil)
+			mcpHTTP := &http.Client{Timeout: 5 * time.Second, Transport: feedbackRecordingRoundTripper{
+				next: feedbackTestBearerTransport{http.DefaultTransport},
+				capture: func(envelope feedbackHTTPEnvelope) {
+					if bytes.Contains(envelope.Body, []byte(`"structuredContent":`)) {
+						lastMCPResponseBytes.Store(int64(envelope.Bytes))
+					}
+				},
+			}}
+			session, err := mcpClient.Connect(context.Background(), &mcp.StreamableClientTransport{
+				Endpoint: service.URL + "/mcp", HTTPClient: mcpHTTP, DisableStandaloneSSE: true,
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			revision := uploadLiveSyncArtifact(t, client, service.URL, project, artifact, http.MethodPost, []byte("<h1>Review fixture</h1>"))
+			base := "/api/v1/review/projects/" + project + "/artifacts/" + artifact
+			authorID, authorName := strings.Repeat("a", 128), strings.Repeat("<", 123)+"日本語🧪é"
+			create := func(operation int, anchor, body string) storage.FeedbackResult {
+				t.Helper()
+				// Send raw HTML-sensitive characters within the accepted input
+				// limits. Output JSON expands them to six bytes apiece.
+				input := fmt.Appendf(nil, `{"artifact_id":"%s","revision_id":"%s","operation_id":"%s","anchor":%s,"body":"%s","author_id":"%s","author_name":"%s","author_kind":"agent"}`,
+					revision.ArtifactID, revision.RevisionID, syncTestID(operation), anchor, body, authorID, authorName)
+				status, data, _ := liveSyncRequest(t, client, service.URL, http.MethodPost, base+"/feedback", "application/json", input, "")
+				var result storage.FeedbackResult
+				if status != http.StatusCreated || json.Unmarshal(data, &result) != nil {
+					t.Fatalf("create thread status=%d body=%s", status, data)
+				}
+				return result
+			}
+			const revisionOnly = `{"type":"revision_only"}`
+			first := create(1, revisionOnly, "First request")
+			readREST := func(path string, value any) []byte {
+				t.Helper()
+				status, data, _ := liveSyncRequest(t, client, service.URL, http.MethodGet, base+path, "", nil, "")
+				if status != http.StatusOK || json.Unmarshal(data, value) != nil {
+					t.Fatalf("GET %s status=%d body=%s", path, status, data)
+				}
+				return data
+			}
+			var initial discussionPageResponse
+			readREST("/discussions", &initial)
+			anchor := fmt.Sprintf(`{"type":"live_hint","live_hint":{"quote":"%s"}}`, tc.quote)
+			if len(anchor) != feedbackAnchorLimit {
+				t.Fatalf("fixture anchor bytes=%d, want %d", len(anchor), feedbackAnchorLimit)
+			}
+			middle := create(2, anchor, tc.body)
+			last := create(3, revisionOnly, "Following request")
+
+			cursor := ""
+			var page discussionPageResponse
+			for i, want := range []storage.FeedbackResult{first, middle, last} {
+				path := "/discussions?limit=1&target_bytes=16384"
+				args := map[string]any{"project": project, "artifact": artifact, "limit": 1, "target_bytes": 16384}
+				if cursor != "" {
+					path += "&cursor=" + cursor
+					args["cursor"] = cursor
+				}
+				page = discussionPageResponse{}
+				restBody := readREST(path, &page)
+				lastMCPResponseBytes.Store(0)
+				mcpResult := callMCPTool(t, session, "feedback_discover", args)
+				mcpResponseBytes := int(lastMCPResponseBytes.Load())
+				mcpBody := byteMustJSON(t, structuredMap(t, mcpResult))
+				var mcpPage discussionPageResponse
+				if mcpResult.IsError || json.Unmarshal(mcpBody, &mcpPage) != nil || !reflect.DeepEqual(page, mcpPage) ||
+					len(restBody) > discussionPageHardLimit || len(mcpBody) > discussionPageHardLimit ||
+					mcpResponseBytes == 0 || i != 1 && mcpResponseBytes > discussionTargetBytes {
+					t.Fatalf("page %d parity/bounds failed: REST=%d MCP payload=%d MCP envelope=%d error=%v", i+1, len(restBody), len(mcpBody), mcpResponseBytes, mcpResult.IsError)
+				}
+				t.Logf("page %d: REST response=%d bytes MCP envelope=%d bytes", i+1, len(restBody), mcpResponseBytes)
+				complete := i == 2
+				if page.Watermark != 3 || page.Complete != complete || page.Partial == complete ||
+					(page.NextCursor == "") != complete || (page.EventsCursor != "") != complete ||
+					len(page.Threads) != 1 || page.Threads[0].Thread.ID != want.ThreadID {
+					t.Fatalf("page %d did not deliver exactly its expected thread and cursor", i+1)
+				}
+				cursor = page.NextCursor
+				if i != 1 {
+					continue
+				}
+				item := page.Threads[0]
+				activity := item.RecentActivity
+				if !reflect.DeepEqual(item.Thread.Context, want.Context) || item.Thread.RevisionID != revision.RevisionID ||
+					item.CreatedBy != want.FeedbackAttribution || activity.FeedbackAttribution != want.FeedbackAttribution ||
+					activity.CommentID != want.CommentID || activity.ThreadID != want.ThreadID || activity.RevisionID != want.RevisionID ||
+					activity.ArtifactID != want.ArtifactID || activity.Sequence != want.Sequence || activity.Action != want.Action ||
+					activity.State != want.State || activity.ThreadVersion != want.ThreadVersion || item.CommentCount != 1 ||
+					strings.Count(string(restBody), `"context":`) != 1 {
+					t.Fatal("middle card lost origin, activity or attribution")
+				}
+				var restDetail struct{ Thread storage.FeedbackThread }
+				readREST("/threads/"+item.Thread.ID, &restDetail)
+				if !reflect.DeepEqual(restDetail.Thread, item.Thread) {
+					t.Fatal("legacy REST thread detail lost the exact saved origin")
+				}
+				if tc.wantPreview {
+					if len(item.Preview) != 1 || item.Preview[0].Body != tc.body || item.Preview[0].Attribution != want.FeedbackAttribution ||
+						item.PreviewTruncated || item.CommentsNextCursor != "" {
+						t.Fatal("middle card lost its short attributed request")
+					}
+				} else {
+					if len(item.Preview) != 0 || !item.PreviewTruncated || item.CommentsNextCursor == "" {
+						t.Fatal("middle card omitted explicit zero-preview continuation")
+					}
+					var comments struct{ Comments []storage.FeedbackResult }
+					commentsBody := readREST("/threads/"+item.Thread.ID+"/comments?cursor="+item.CommentsNextCursor, &comments)
+					if !reflect.DeepEqual(comments.Comments, []storage.FeedbackResult{want}) {
+						t.Fatal("comments continuation lost the exact attributed comment")
+					}
+					t.Logf("exact comments continuation: REST response=%d bytes", len(commentsBody))
+				}
+				detail := callMCPTool(t, session, "feedback_get_thread", map[string]any{
+					"project": project, "artifact": artifact, "thread_id": item.Thread.ID,
+				})
+				var detailEnvelope struct{ Thread discussionThreadResponse }
+				detailBody := byteMustJSON(t, structuredMap(t, detail))
+				if detail.IsError || json.Unmarshal(detailBody, &detailEnvelope) != nil ||
+					len(detailBody) > discussionPageHardLimit || !reflect.DeepEqual(detailEnvelope.Thread, item) {
+					t.Fatalf("MCP thread detail diverged from bounded discovery, envelope=%d", lastMCPResponseBytes.Load())
+				}
+				t.Logf("MCP thread detail envelope=%d bytes", lastMCPResponseBytes.Load())
+			}
+
+			eventArgs := map[string]any{"project": project, "artifact": artifact, "limit": 1, "target_bytes": 16384, "cursor": initial.EventsCursor}
+			delta := callMCPTool(t, session, "feedback_deltas", eventArgs)
+			var pulled feedbackDeltaPageResponse
+			if delta.IsError || json.Unmarshal(byteMustJSON(t, structuredMap(t, delta)), &pulled) != nil ||
+				pulled.Watermark != 3 || pulled.NextCursor == "" || pulled.CheckpointCursor != "" || !reflect.DeepEqual(pulled.Events, []storage.FeedbackEvent{middle.FeedbackEvent}) {
+				t.Fatal("MCP delta did not deliver the exact escaped-origin event at fixed watermark 3")
+			}
+			t.Logf("MCP escaped-origin delta envelope=%d bytes", lastMCPResponseBytes.Load())
+			appended := postLiveSyncReply(t, client, service.URL, base, last.ThreadID, revision, syncTestID(4), "Appended while paging", "agent:reply", "Reply agent", "agent")
+			var resumed feedbackDeltaPageResponse
+			readREST("/events?limit=1&target_bytes=16384&cursor="+pulled.NextCursor, &resumed)
+			if !resumed.Complete || resumed.Watermark != 3 || resumed.CheckpointCursor != page.EventsCursor || !resumed.NewerEventsAvailable ||
+				!reflect.DeepEqual(resumed.Events, []storage.FeedbackEvent{last.FeedbackEvent}) {
+				t.Fatal("resumed REST delta did not stop at the snapshot watermark")
+			}
+			var next feedbackDeltaPageResponse
+			readREST("/events?cursor="+page.EventsCursor, &next)
+			if !next.Complete || next.Watermark != 4 || !reflect.DeepEqual(next.Events, []storage.FeedbackEvent{appended.FeedbackEvent}) {
+				t.Fatal("completed snapshot cursor did not deliver the later append exactly once")
+			}
+		})
+	}
 }
 
 func TestFeedbackSynchronizationRejectsInvalidScopeAndArtifactReuse(t *testing.T) {
@@ -770,6 +947,16 @@ type feedbackHTTPEnvelope struct {
 type feedbackRecordingRoundTripper struct {
 	next    http.RoundTripper
 	capture func(feedbackHTTPEnvelope)
+}
+
+type feedbackTestBearerTransport struct {
+	http.RoundTripper
+}
+
+func (r feedbackTestBearerTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	request = request.Clone(request.Context())
+	request.Header.Set("Authorization", "Bearer "+feedbackTestToken)
+	return r.RoundTripper.RoundTrip(request)
 }
 
 func (r feedbackRecordingRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {

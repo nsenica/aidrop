@@ -628,18 +628,28 @@ func buildDiscussionThread(ctx context.Context, view *storage.FeedbackView, arti
 			Sequence: event.Sequence, Body: *comment.Body, Attribution: event.FeedbackAttribution,
 		})
 	}
-	item := discussionThreadResponse{
-		Thread: publicFeedbackThread(builder.thread), CreatedBy: builder.createdBy,
-		CommentCount: builder.commentCount, ReplyCount: builder.replyCount,
-		RecentActivity: publicFeedbackEvent(builder.recentActivity), Preview: builder.preview,
-		PreviewTruncated: builder.commentCount > len(builder.preview),
+	item, err := builder.response(artifactID, view.Version())
+	if err != nil {
+		return discussionThreadResponse{}, err
 	}
-	if item.PreviewTruncated {
-		if err := setCommentsContinuation(&item, artifactID, view.Version()); err != nil {
+	for {
+		if err := feedbackReadContextError(ctx); err != nil {
+			return discussionThreadResponse{}, err
+		}
+		body, err := json.Marshal(map[string]any{"ok": true, "thread": item})
+		if err != nil {
+			return discussionThreadResponse{}, err
+		}
+		if len(body) <= discussionPageHardLimit {
+			return item, nil
+		}
+		if len(item.Preview) == 0 {
+			return discussionThreadResponse{}, feedbackError(http.StatusRequestEntityTooLarge, "feedback_page_item_too_large", "one discussion record without previews exceeds the 16 KiB hard page limit")
+		}
+		if err := trimDiscussionPreview(&item, artifactID, view.Version()); err != nil {
 			return discussionThreadResponse{}, err
 		}
 	}
-	return item, nil
 }
 
 func runMCPFeedback[T any](ctx context.Context, operationID string, write bool, fn func() (T, error)) (T, error) {

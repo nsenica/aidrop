@@ -64,12 +64,24 @@ type feedbackCommentPreview struct {
 	Attribution storage.FeedbackAttribution `json:"attribution"`
 }
 
+type discussionActivity struct {
+	Sequence      uint64                 `json:"sequence"`
+	ArtifactID    string                 `json:"artifact_id"`
+	RevisionID    string                 `json:"revision_id"`
+	ThreadID      string                 `json:"thread_id"`
+	CommentID     string                 `json:"comment_id,omitempty"`
+	Action        storage.FeedbackAction `json:"action"`
+	State         storage.FeedbackState  `json:"state"`
+	ThreadVersion uint64                 `json:"thread_version"`
+	storage.FeedbackAttribution
+}
+
 type discussionThreadResponse struct {
 	Thread             storage.FeedbackThread      `json:"thread"`
 	CreatedBy          storage.FeedbackAttribution `json:"created_by"`
 	CommentCount       int                         `json:"comment_count"`
 	ReplyCount         int                         `json:"reply_count"`
-	RecentActivity     storage.FeedbackEvent       `json:"recent_activity"`
+	RecentActivity     discussionActivity          `json:"recent_activity"`
 	Preview            []feedbackCommentPreview    `json:"preview"`
 	PreviewTruncated   bool                        `json:"preview_truncated"`
 	CommentsNextCursor string                      `json:"comments_next_cursor,omitempty"`
@@ -114,6 +126,26 @@ type discussionThreadBuilder struct {
 	preview        []feedbackCommentPreview
 }
 
+func (b *discussionThreadBuilder) response(artifactID string, snapshotVersion uint64) (discussionThreadResponse, error) {
+	event := b.recentActivity
+	item := discussionThreadResponse{
+		Thread: publicFeedbackThread(b.thread), CreatedBy: b.createdBy,
+		CommentCount: b.commentCount, ReplyCount: b.replyCount,
+		RecentActivity: discussionActivity{
+			Sequence: event.Sequence, ArtifactID: event.ArtifactID, RevisionID: event.RevisionID,
+			ThreadID: event.ThreadID, CommentID: event.CommentID, Action: event.Action,
+			State: event.State, ThreadVersion: event.ThreadVersion, FeedbackAttribution: event.FeedbackAttribution,
+		},
+		Preview: b.preview, PreviewTruncated: b.commentCount > len(b.preview),
+	}
+	if item.PreviewTruncated {
+		if err := setCommentsContinuation(&item, artifactID, snapshotVersion); err != nil {
+			return discussionThreadResponse{}, err
+		}
+	}
+	return item, nil
+}
+
 func feedbackReadContextError(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return feedbackError(http.StatusServiceUnavailable, "feedback_timeout", "bounded feedback work expired before a complete result was available")
@@ -137,16 +169,10 @@ func setCommentsContinuation(item *discussionThreadResponse, artifactID string, 
 	return nil
 }
 
-func trimDiscussionPreview(item *discussionThreadResponse, artifactID string, snapshotVersion uint64) (bool, error) {
-	if len(item.Preview) == 0 {
-		return false, nil
-	}
+func trimDiscussionPreview(item *discussionThreadResponse, artifactID string, snapshotVersion uint64) error {
 	item.Preview = item.Preview[:len(item.Preview)-1]
 	item.PreviewTruncated = true
-	if err := setCommentsContinuation(item, artifactID, snapshotVersion); err != nil {
-		return false, err
-	}
-	return true, nil
+	return setCommentsContinuation(item, artifactID, snapshotVersion)
 }
 
 func parseDiscussionQuery(r *http.Request) (discussionQuery, error) {
@@ -491,84 +517,79 @@ func buildDiscussionPage(ctx context.Context, view *storage.FeedbackView, artifa
 	}
 
 	for _, threadID := range order {
-		builder := builders[threadID]
-		item := discussionThreadResponse{
-			Thread: publicFeedbackThread(builder.thread), CreatedBy: builder.createdBy,
-			CommentCount: builder.commentCount, ReplyCount: builder.replyCount,
-			RecentActivity: publicFeedbackEvent(builder.recentActivity), Preview: builder.preview,
-			PreviewTruncated: builder.commentCount > len(builder.preview),
-		}
-		if item.PreviewTruncated {
-			if err := setCommentsContinuation(&item, artifactID, view.Version()); err != nil {
-				return discussionPageResponse{}, nil, err
-			}
+		item, err := builders[threadID].response(artifactID, page.SnapshotVersion)
+		if err != nil {
+			return discussionPageResponse{}, nil, err
 		}
 		page.Threads = append(page.Threads, item)
 	}
 
-	page, body, err := fitDiscussionPage(ctx, page, sequences, more, query.targetBytes, scope)
-	if err != nil {
-		return discussionPageResponse{}, nil, err
-	}
-	return page, body, nil
+	return fitDiscussionPage(ctx, page, sequences, more, scope)
 }
 
-func fitDiscussionPage(ctx context.Context, page discussionPageResponse, sequences []uint64, more bool, targetBytes int, scope [16]byte) (discussionPageResponse, []byte, error) {
-	for {
+func fitDiscussionPage(ctx context.Context, page discussionPageResponse, sequences []uint64, more bool, scope [16]byte) (discussionPageResponse, []byte, error) {
+	if err := feedbackReadContextError(ctx); err != nil {
+		return discussionPageResponse{}, nil, err
+	}
+	if len(page.Threads) == 0 {
+		return marshalDiscussionPage(page, 0, scope)
+	}
+
+	var delivered discussionPageResponse
+	var body []byte
+	for i := range page.Threads {
 		if err := feedbackReadContextError(ctx); err != nil {
 			return discussionPageResponse{}, nil, err
 		}
-		hasMore := more
-		page.NextCursor = ""
-		page.EventsCursor = ""
-		if hasMore && len(page.Threads) > 0 {
-			cursor, err := encodeDiscussionCursor(discussionCursor{
-				kind: discussionCursorSnapshot, artifactID: page.ArtifactID, scope: scope,
-				snapshotVersion: page.SnapshotVersion, lastSequence: sequences[len(page.Threads)-1],
-			})
-			if err != nil {
-				return discussionPageResponse{}, nil, err
-			}
-			page.NextCursor = cursor
-		} else if hasMore {
-			return discussionPageResponse{}, nil, feedbackError(http.StatusRequestEntityTooLarge, "feedback_page_item_too_large", "no complete discussion item fits the hard page limit")
-		} else {
-			cursor, err := encodeDiscussionCheckpoint(page.ArtifactID, page.SnapshotVersion)
-			if err != nil {
-				return discussionPageResponse{}, nil, err
-			}
-			page.EventsCursor = cursor
+		candidate := page
+		candidate.Threads = page.Threads[:i+1]
+		var nextAfter uint64
+		if more || i+1 < len(page.Threads) {
+			nextAfter = sequences[i]
 		}
-		page.Partial, page.Complete = page.NextCursor != "", page.NextCursor == ""
-		body, err := json.Marshal(page)
+		candidate, encoded, err := marshalDiscussionPage(candidate, nextAfter, scope)
 		if err != nil {
 			return discussionPageResponse{}, nil, err
 		}
-		if len(body) > discussionPageHardLimit {
-			trimmed := false
-			for i := len(page.Threads) - 1; i >= 0; i-- {
-				if len(page.Threads[i].Preview) == 0 {
-					continue
-				}
-				trimmed, err = trimDiscussionPreview(&page.Threads[i], page.ArtifactID, page.SnapshotVersion)
-				if err != nil {
-					return discussionPageResponse{}, nil, err
-				}
-				break
-			}
-			if trimmed {
-				continue
-			}
-			if len(page.Threads) <= 1 {
+		// Keep the previews already delivered on the fitting prefix. Only trim
+		// when the first card alone would prevent this page from advancing.
+		if i > 0 && len(encoded) > page.TargetBytes {
+			break
+		}
+		for len(encoded) > discussionPageHardLimit {
+			item := &candidate.Threads[i]
+			if len(item.Preview) == 0 {
 				return discussionPageResponse{}, nil, feedbackError(http.StatusRequestEntityTooLarge, "feedback_page_item_too_large", "one discussion record without previews exceeds the 16 KiB hard page limit")
 			}
-		} else if len(body) <= targetBytes || len(page.Threads) <= 1 {
-			return page, body, nil
+			if err := trimDiscussionPreview(item, page.ArtifactID, page.SnapshotVersion); err != nil {
+				return discussionPageResponse{}, nil, err
+			}
+			encoded, err = json.Marshal(candidate)
+			if err != nil {
+				return discussionPageResponse{}, nil, err
+			}
 		}
-		page.Threads = page.Threads[:len(page.Threads)-1]
-		sequences = sequences[:len(sequences)-1]
-		more = true
+		delivered, body = candidate, encoded
 	}
+	return delivered, body, nil
+}
+
+func marshalDiscussionPage(page discussionPageResponse, nextAfter uint64, scope [16]byte) (discussionPageResponse, []byte, error) {
+	page.Partial, page.Complete = nextAfter != 0, nextAfter == 0
+	var err error
+	if page.Partial {
+		page.NextCursor, err = encodeDiscussionCursor(discussionCursor{
+			kind: discussionCursorSnapshot, artifactID: page.ArtifactID, scope: scope,
+			snapshotVersion: page.SnapshotVersion, lastSequence: nextAfter,
+		})
+	} else {
+		page.EventsCursor, err = encodeDiscussionCheckpoint(page.ArtifactID, page.SnapshotVersion)
+	}
+	if err != nil {
+		return discussionPageResponse{}, nil, err
+	}
+	body, err := json.Marshal(page)
+	return page, body, err
 }
 
 func (s *server) feedbackDeltas(w http.ResponseWriter, r *http.Request) {
@@ -650,6 +671,9 @@ func (s *server) feedbackDeltas(w http.ResponseWriter, r *http.Request) {
 }
 
 func buildFeedbackDeltaPage(ctx context.Context, view *storage.FeedbackView, artifactID string, after, watermark uint64, query deltaQuery, scope [16]byte) (feedbackDeltaPageResponse, []byte, error) {
+	if err := feedbackReadContextError(ctx); err != nil {
+		return feedbackDeltaPageResponse{}, nil, err
+	}
 	page := feedbackDeltaPageResponse{
 		SchemaVersion: discussionSchemaVersion, ArtifactID: artifactID,
 		AfterSequence: after, Watermark: watermark, CurrentVersion: view.Version(),
@@ -658,7 +682,7 @@ func buildFeedbackDeltaPage(ctx context.Context, view *storage.FeedbackView, art
 		NewerEventsAvailable: view.Version() > watermark,
 	}
 	for sequence := after + 1; sequence <= watermark; sequence++ {
-		if sequence&255 == 1 {
+		if (sequence-after)&255 == 0 {
 			if err := feedbackReadContextError(ctx); err != nil {
 				return feedbackDeltaPageResponse{}, nil, err
 			}
