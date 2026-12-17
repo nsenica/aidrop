@@ -179,12 +179,15 @@ selected revision. Browser-enforced root, external, base-URL, or unsupported
 navigation behavior can leave the revision or remain unavailable.
 Each in-shell history entry retains the immutable artifact and revision context
 shown when it was created, so Back and Forward restore that selection even if a
-latest alias has advanced since then.
+latest alias has advanced since then. Status messages from the departing view
+clear when the shell opens another context.
 
 **Include other revisions** deliberately broadens the thread list to
 retained revisions of this artifact. Open a thread to load its original
 revision. **Return to discussion** reopens the most recently viewed discussion
-for this artifact after a switch and checks its current state by thread ID.
+for this artifact and checks its current state by thread ID. The detail and any
+visible row use the newest thread version the shell has read, even when a list
+page arrives late.
 **Open sent discussion** can take you to the thread confirmed by a completed
 send. Availability of a new version says nothing about whether a particular
 comment was addressed. Sending a reply leaves the thread's resolution state
@@ -210,7 +213,8 @@ version, coordinate units, and pinned revision separately from the live page.
 The text appears in a read-only text pane that supports mouse and keyboard
 selection within one supported text block.
 Keyboard focus navigation preserves a pending source selection so the reviewer
-can reach trusted confirmation without reselecting it.
+can reach trusted confirmation without reselecting it. Returning to a revision
+restores its pending saved passage while keeping the file chooser usable.
 Changing or reloading the stored file, or completing an unsupported replacement
 selection even when the pointer leaves the text pane, clears an unconfirmed
 stored-text suggestion. An unsupported Markdown replacement likewise retires

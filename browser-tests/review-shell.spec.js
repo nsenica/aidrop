@@ -2404,6 +2404,171 @@ test('P15 return revalidates a paged discussion and ignores detail superseded by
   }
 });
 
+test('P15 Back retires the announcement from a failed return to discussion', async ({ page, request }) => {
+  const artifact = 'p15-back-announcement';
+  const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+  const original = await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 3300, 'Back to R1');
+  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+  const r2Path = revision(artifact, r2.revision_id) + '/preview/';
+  const button = name => page.getByRole('button', { name, exact: true });
+  const announcement = page.locator('#revision-announcement');
+  const preview = page.frameLocator('#artifact-frame');
+
+  await page.goto(r1Path);
+  await button('Comments').click();
+  await page.locator(`[data-thread-id="${original.thread_id}"]`).click();
+  await button('Open latest revision').click();
+  await expect(page).toHaveURL(r2Path);
+  await expect(announcement).toContainText('Revision opened.');
+  await page.route(r1Path, route => route.fulfill({ status: 503 }), { times: 1 });
+  await button('Return to discussion').click();
+  await expect(announcement).toHaveText(`The requested revision is unavailable (503). Still viewing revision ${r2.revision_id}.`);
+  await expect(preview.getByRole('heading', { name: 'Browse R2' })).toBeVisible();
+
+  await page.goBack();
+  await expect(page).toHaveURL(r1Path);
+  await expect(preview.getByRole('heading', { name: 'Browse R1' })).toBeVisible();
+  await expect(page.locator('#viewed-revision')).toHaveText(`Viewing revision ${r1.revision_id}`);
+  await expect(page.locator('#revision-link')).toHaveAttribute('href', r1Path);
+  await expect(page.locator('#revision-update')).toBeVisible();
+  await expect(announcement).not.toContainText('Still viewing revision');
+});
+
+test('P15 a linked artifact retires the previous artifact’s update announcement', async ({ page, request }) => {
+  const artifact = 'p15-linked-announcement';
+  const destination = artifact + '-target';
+  const target = await publishMarkdown(request, destination, '# Linked destination');
+  const r1 = await publishMarkdown(request, artifact, `[Linked artifact](${latest(destination)})`);
+  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const announcement = page.locator('#revision-announcement');
+  const notice = page.locator('#revision-update');
+  await page.goto(revision(artifact, r1.revision_id) + '/preview/');
+  await expect(notice).toBeVisible();
+  await expect(announcement).toHaveText(`Newer revision available: ${r2.revision_id}.`);
+
+  const preview = page.frameLocator('#artifact-frame');
+  await preview.getByRole('link', { name: 'Linked artifact' }).click();
+  await page.getByRole('button', { name: 'Open linked artifact' }).click();
+  await expect(page).toHaveURL(latest(destination));
+  await expect(preview.getByRole('heading', { name: 'Linked destination' })).toBeVisible();
+  await expect(page.locator('#viewed-revision')).toHaveText(`Viewing revision ${target.revision_id}`);
+  await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${target.revision_id}`);
+  await expect(notice).toBeHidden();
+  await expect(announcement).toBeEmpty();
+});
+
+for (const listFirst of [true, false]) {
+  test(`P15 reconciles discussion row and detail with the old page arriving ${listFirst ? 'first' : 'last'}`, async ({ page, request }) => {
+    const artifact = `p15-discussion-page-${listFirst ? 'first' : 'last'}`;
+    const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+    const original = await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 3400, 'Discussion to revalidate');
+    const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+    const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+    const r2Path = revision(artifact, r2.revision_id) + '/preview/';
+    const button = name => page.getByRole('button', { name, exact: true });
+    const row = page.locator(`[data-thread-id="${original.thread_id}"]`);
+    const title = page.locator('#thread-title');
+    const threadList = `/api/v1/review/projects/${project}/artifacts/${artifact}/threads?limit=50&revision_id=${r1.revision_id}`;
+
+    async function moderate(action, version, state) {
+      const response = await request.patch(`${management(artifact)}/feedback/threads/${original.thread_id}`, {
+        headers: { authorization: `Bearer ${token}` },
+        data: {
+          artifact_id: r1.artifact_id, revision_id: r1.revision_id,
+          operation_id: (3410 + version).toString(16).padStart(32, '0'),
+          action, expected_version: version,
+        },
+      });
+      expect(response.status()).toBe(200);
+      expect((await response.json()).state).toBe(state);
+    }
+
+    await page.goto(r1Path);
+    await button('Comments').click();
+    await row.click();
+    await expect(title).toHaveText('Revision comment · open');
+    await button('Open latest revision').click();
+    await expect(page).toHaveURL(r2Path);
+
+    const held = deferred();
+    const release = deferred();
+    await page.route(threadList, async route => {
+      const response = await route.fetch();
+      const payload = await response.json();
+      held.resolve(payload.threads[0].thread.state);
+      await release.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    try {
+      await button('Return to discussion').click();
+      expect(await held.promise).toBe('open');
+      await expect(title).toHaveText('Revision comment · open');
+      await moderate('resolve', 1, 'resolved');
+      if (listFirst) {
+        release.resolve();
+        await expect(row).toContainText('open · 1 comments');
+      }
+      await button('Return to discussion').click();
+      await expect(title).toHaveText('Revision comment · resolved');
+      await expect(title).toBeFocused();
+      if (!listFirst) {
+        await expect(row).toHaveCount(0);
+        release.resolve();
+      }
+      await expect(row).toContainText('resolved · 1 comments');
+      await row.click();
+      await expect(title).toHaveText('Revision comment · resolved');
+      await expect(page.getByText('Discussion to revalidate')).toBeVisible();
+
+      await moderate('reopen', 2, 'open');
+      await button('Return to discussion').click();
+      await expect(row).toContainText('open · 1 comments');
+      await row.click();
+      await expect(title).toHaveText('Revision comment · open');
+      await button('Reply').click();
+      await expect(page.locator('#draft-origin')).toContainText(`Reply to ${original.thread_id.slice(0, 12)}`);
+    } finally {
+      release.resolve();
+    }
+  });
+}
+
+test('P15 restores file choices without replacing a pending saved selection', async ({ page, request }) => {
+  const artifact = 'p15-restored-file-choices';
+  const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+  const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+  const button = name => page.getByRole('button', { name, exact: true });
+  const source = page.getByRole('textbox', { name: 'Read-only stored text from index.html' });
+  const savedText = page.locator('#selection-quote');
+  await page.goto(r1Path);
+  await button('Comments').click();
+  await page.getByText('Choose saved text', { exact: true }).press('Enter');
+  await expect(source).toContainText('Browse R1');
+  await source.press('Control+Home');
+  await page.keyboard.press('Shift+End');
+  await expect(savedText).toHaveText('Browse R1');
+  await button('Open latest revision').click();
+  await button('Keep work and switch').click();
+  await expect(page).toHaveURL(revision(artifact, r2.revision_id) + '/preview/');
+  await page.goBack();
+  await expect(page).toHaveURL(r1Path);
+  await expect(page.locator('#stored-source')).toHaveJSProperty('open', true);
+  await expect(savedText).toHaveText('Browse R1');
+  await button('Confirm context').click();
+  await expect(page.locator('#draft-origin')).toContainText(r1.revision_id);
+  await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Feedback from restored saved text');
+  await button('Send').click();
+  await expect(page.locator('#feedback-status')).toContainText(`Comment sent to ${project}/${artifact} · ${r1.revision_id}`);
+  const saved = await feedbackSnapshot(request, artifact, r1.revision_id);
+  expect(saved.threads[0].thread.context.anchor.stored_projection.quote).toBe('Browse R1');
+
+  await expect(page.locator('#source-file option[value="index.html"]')).toHaveCount(1);
+  await button('Load stored text').click();
+  await expect(source).toContainText('Browse R1');
+});
+
 test('P15 the URL and base warning follows the loaded format through browser history', async ({ page, request }) => {
   const artifact = 'p15-revision-format';
   const r1 = await publishMarkdown(request, artifact, '# Markdown R1');
