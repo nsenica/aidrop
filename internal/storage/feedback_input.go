@@ -182,8 +182,8 @@ func (input *ModerateFeedbackInput) UnmarshalJSON(body []byte) error {
 }
 
 func decodeFeedbackInput(body []byte, input any) error {
-	if !utf8.Valid(body) || !validFeedbackUnicodeEscapes(body) {
-		return fmt.Errorf("%w: malformed JSON Unicode", ErrInvalidFeedback)
+	if err := ValidateFeedbackJSONUnicode(body); err != nil {
+		return err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -231,6 +231,14 @@ func checkFeedbackFields(decoder *json.Decoder) error {
 	}
 	_, err = decoder.Token()
 	return err
+}
+
+// ValidateFeedbackJSONUnicode rejects lossy decoding of feedback JSON.
+func ValidateFeedbackJSONUnicode(body []byte) error {
+	if !utf8.Valid(body) || !validFeedbackUnicodeEscapes(body) {
+		return fmt.Errorf("%w: malformed JSON Unicode", ErrInvalidFeedback)
+	}
+	return nil
 }
 
 // encoding/json otherwise replaces unpaired escaped UTF-16 surrogates with

@@ -75,7 +75,11 @@ func newFeedbackGate() *feedbackGate {
 }
 
 func (g *feedbackGate) acquire(deadline time.Time) (func(), bool) {
-	if time.Until(deadline) <= 0 {
+	return g.acquireContext(context.Background(), deadline)
+}
+
+func (g *feedbackGate) acquireContext(ctx context.Context, deadline time.Time) (func(), bool) {
+	if time.Until(deadline) <= 0 || ctx.Err() != nil {
 		return nil, false
 	}
 	select {
@@ -91,20 +95,21 @@ func (g *feedbackGate) acquire(deadline time.Time) (func(), bool) {
 	}
 	g.waiting++
 	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.waiting--
+		g.mu.Unlock()
+	}()
 
 	wait := min(feedbackQueueWait, time.Until(deadline))
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case g.slots <- struct{}{}:
-		g.mu.Lock()
-		g.waiting--
-		g.mu.Unlock()
 		return func() { <-g.slots }, true
 	case <-timer.C:
-		g.mu.Lock()
-		g.waiting--
-		g.mu.Unlock()
+		return nil, false
+	case <-ctx.Done():
 		return nil, false
 	}
 }
@@ -415,6 +420,19 @@ func feedbackError(status int, code, message string) error {
 	return &feedbackHTTPError{status, code, message}
 }
 
+func feedbackProjectionServiceError(err error) *feedbackHTTPError {
+	switch {
+	case errors.Is(err, storage.ErrHTMLBusy):
+		return &feedbackHTTPError{http.StatusServiceUnavailable, "feedback_validation_busy", "stored projection validation is busy; retry the same intent"}
+	case errors.Is(err, storage.ErrHTMLMetadataLimit):
+		return &feedbackHTTPError{http.StatusServiceUnavailable, "feedback_validation_unavailable", "retained revision metadata exceeds stored projection validation limits"}
+	case errors.Is(err, storage.ErrHTMLUnavailable):
+		return &feedbackHTTPError{http.StatusServiceUnavailable, "feedback_validation_unavailable", "retained source validation is unavailable"}
+	default:
+		return nil
+	}
+}
+
 func writeFeedbackError(w http.ResponseWriter, err error, operationID string) {
 	var api *feedbackHTTPError
 	if errors.As(err, &api) {
@@ -429,6 +447,13 @@ func writeFeedbackError(w http.ResponseWriter, err error, operationID string) {
 			Message     string `json:"message"`
 			OperationID string `json:"operation_id"`
 		}{"feedback_outcome_uncertain", "storage could not confirm the write; retry the identical intent with this operation_id", uncertain.OperationID})
+		return
+	}
+	if projection := feedbackProjectionServiceError(err); projection != nil {
+		if projection.code == "feedback_validation_busy" {
+			w.Header().Set("Retry-After", feedbackRetryAfter)
+		}
+		writeError(w, projection.status, projection.code, projection.message)
 		return
 	}
 	switch {
@@ -449,13 +474,6 @@ func writeFeedbackError(w http.ResponseWriter, err error, operationID string) {
 	case errors.Is(err, storage.ErrRevisionStorageUnavailable):
 		w.Header().Set("Retry-After", feedbackRetryAfter)
 		writeError(w, http.StatusServiceUnavailable, "feedback_storage_unavailable", "revision storage is unavailable")
-	case errors.Is(err, storage.ErrHTMLBusy):
-		w.Header().Set("Retry-After", feedbackRetryAfter)
-		writeError(w, http.StatusServiceUnavailable, "feedback_validation_busy", "stored projection validation is busy; retry the same intent")
-	case errors.Is(err, storage.ErrHTMLMetadataLimit):
-		writeError(w, http.StatusServiceUnavailable, "feedback_validation_unavailable", "retained revision metadata exceeds stored projection validation limits")
-	case errors.Is(err, storage.ErrHTMLUnavailable):
-		writeError(w, http.StatusServiceUnavailable, "feedback_validation_unavailable", "retained source validation is unavailable")
 	default:
 		_ = operationID
 		writeError(w, http.StatusInternalServerError, "internal_error", "feedback operation failed")

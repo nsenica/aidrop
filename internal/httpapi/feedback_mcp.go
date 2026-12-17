@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sync/atomic"
 	"time"
 
 	"aidrop/internal/storage"
@@ -83,11 +82,6 @@ type feedbackMCPModerateInput struct {
 	AuthorID        string `json:"author_id,omitempty" jsonschema:"optional declared participant ID; not verified and grants no privilege"`
 	AuthorName      string `json:"author_name,omitempty" jsonschema:"optional declared display name; not verified"`
 	AuthorKind      string `json:"author_kind,omitempty" jsonschema:"optional declared kind: human, agent or unknown"`
-}
-
-type feedbackMCPWorkResult[T any] struct {
-	value T
-	err   error
 }
 
 func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
@@ -294,9 +288,6 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 			return feedbackMCPError(err, input.OperationID), nil, nil
 		}
 		write := input.storageInput()
-		if err := validateMCPFeedbackWrite(write, &write.Anchor); err != nil {
-			return feedbackMCPError(err, input.OperationID), nil, nil
-		}
 		result, err := runMCPFeedback(ctx, input.OperationID, true, func() (storage.FeedbackResult, error) {
 			return management.Comments().Create(input.Project, input.Artifact, write)
 		})
@@ -318,9 +309,6 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 			return feedbackMCPError(err, input.OperationID), nil, nil
 		}
 		write := input.storageInput()
-		if err := validateMCPFeedbackWrite(write, nil); err != nil {
-			return feedbackMCPError(err, input.OperationID), nil, nil
-		}
 		result, err := runMCPFeedback(ctx, input.OperationID, true, func() (storage.FeedbackResult, error) {
 			return management.Comments().Reply(input.Project, input.Artifact, write)
 		})
@@ -351,9 +339,6 @@ func registerFeedbackMCPTools(mcpServer *mcp.Server, app *server) {
 			},
 			ThreadID: input.ThreadID, CommentID: input.CommentID,
 			Action: storage.FeedbackAction(input.Action), ExpectedVersion: input.ExpectedVersion,
-		}
-		if err := validateMCPFeedbackPayload(moderation); err != nil {
-			return feedbackMCPError(err, input.OperationID), nil, nil
 		}
 		result, err := runMCPFeedback(ctx, input.OperationID, true, func() (storage.FeedbackResult, error) {
 			return management.Moderate(input.Project, input.Artifact, moderation)
@@ -455,6 +440,11 @@ func validateMCPRawFeedbackArguments(request *mcp.CallToolRequest, anchor bool) 
 	if len(body) > feedbackRawBodyLimit {
 		return feedbackError(http.StatusRequestEntityTooLarge, "payload_too_large", "feedback tool input exceeds 8192 bytes")
 	}
+	// The SDK's typed input can contain replacement characters introduced
+	// during schema validation. Check the original bytes before using it.
+	if err := storage.ValidateFeedbackJSONUnicode(body); err != nil {
+		return feedbackError(http.StatusBadRequest, "invalid_feedback", "feedback tool arguments contain malformed JSON Unicode")
+	}
 	if err := validateStrictJSONObject(body); err != nil {
 		return feedbackError(http.StatusBadRequest, "invalid_feedback", "feedback tool arguments contain duplicate, null, malformed or trailing JSON fields")
 	}
@@ -537,33 +527,6 @@ func (input feedbackMCPReplyInput) storageInput() storage.ReplyFeedbackInput {
 		},
 		ThreadID: input.ThreadID, Body: input.Body,
 	}
-}
-
-func validateMCPFeedbackWrite(input any, anchor *storage.FeedbackAnchor) error {
-	if err := validateMCPFeedbackPayload(input); err != nil {
-		return err
-	}
-	if anchor != nil {
-		data, err := json.Marshal(anchor)
-		if err != nil {
-			return err
-		}
-		if len(data) > feedbackAnchorLimit {
-			return feedbackError(http.StatusRequestEntityTooLarge, "anchor_too_large", "raw anchor value exceeds 2048 bytes")
-		}
-	}
-	return nil
-}
-
-func validateMCPFeedbackPayload(value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	if len(data) > feedbackRawBodyLimit {
-		return feedbackError(http.StatusRequestEntityTooLarge, "payload_too_large", "feedback input exceeds 8192 encoded bytes")
-	}
-	return nil
 }
 
 func summarizeFeedbackView(view *storage.FeedbackView, artifactID, revisionFilter string) feedbackSummaryResponse {
@@ -654,35 +617,51 @@ func buildDiscussionThread(ctx context.Context, view *storage.FeedbackView, arti
 
 func runMCPFeedback[T any](ctx context.Context, operationID string, write bool, fn func() (T, error)) (T, error) {
 	var zero T
-	if err := ctx.Err(); err != nil {
-		return zero, feedbackError(http.StatusServiceUnavailable, "feedback_timeout", "feedback operation was canceled before it started")
+	ctx, cancel := context.WithTimeout(ctx, feedbackBudget)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	release, admitted := processFeedbackGate.acquireContext(ctx, deadline)
+	if ctx.Err() != nil || !time.Now().Before(deadline) {
+		if admitted {
+			release()
+		}
+		return mcpTimeoutValue[T](operationID, write, false)
 	}
-	deadline := time.Now().Add(feedbackBudget)
-	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
-	release, admitted := processFeedbackGate.acquire(deadline)
 	if !admitted {
 		return zero, feedbackError(http.StatusTooManyRequests, "feedback_overloaded", "feedback capacity is full; retry after two seconds")
 	}
-	result := make(chan feedbackMCPWorkResult[T], 1)
-	var started atomic.Bool
+
+	work := &feedbackWork[T]{done: make(chan struct{})}
 	go func() {
-		started.Store(true)
+		defer close(work.done)
+		defer release()
+		work.mu.Lock()
+		if work.state == feedbackWorkCanceled || ctx.Err() != nil || !time.Now().Before(deadline) {
+			work.state = feedbackWorkCanceled
+			work.mu.Unlock()
+			return
+		}
+		work.state = feedbackWorkRunning
+		work.mu.Unlock()
+
 		value, err := fn()
-		result <- feedbackMCPWorkResult[T]{value: value, err: err}
-		release()
+		work.mu.Lock()
+		work.value, work.err, work.state = value, err, feedbackWorkComplete
+		work.mu.Unlock()
 	}()
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
 	select {
-	case outcome := <-result:
-		return outcome.value, outcome.err
-	case <-timer.C:
-		return mcpTimeoutValue[T](operationID, write, started.Load())
+	case <-work.done:
 	case <-ctx.Done():
-		return mcpTimeoutValue[T](operationID, write, started.Load())
 	}
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	if work.state == feedbackWorkComplete {
+		return work.value, work.err
+	}
+	if work.state == feedbackWorkPending {
+		work.state = feedbackWorkCanceled
+	}
+	return mcpTimeoutValue[T](operationID, write, work.state == feedbackWorkRunning)
 }
 
 func runMCPFeedbackRead[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
@@ -703,9 +682,12 @@ func mcpTimeoutValue[T any](operationID string, write, started bool) (T, error) 
 
 func feedbackMCPError(err error, operationID string) *mcp.CallToolResult {
 	var api *feedbackHTTPError
-	if errors.As(err, &api) {
+	if !errors.As(err, &api) {
+		api = feedbackProjectionServiceError(err)
+	}
+	if api != nil {
 		value := map[string]any{"code": api.code, "message": api.message, "http_status": api.status}
-		if api.code == "feedback_overloaded" {
+		if api.code == "feedback_overloaded" || api.code == "feedback_validation_busy" {
 			value["retry_after_seconds"] = 2
 		}
 		return mcpStructuredError(api.message, value, nil)
@@ -714,7 +696,7 @@ func feedbackMCPError(err error, operationID string) *mcp.CallToolResult {
 	if errors.As(err, &uncertain) {
 		return mcpStructuredError("Feedback write outcome is uncertain; retry the identical intent with the same operation_id.", map[string]any{
 			"code": "feedback_outcome_uncertain", "message": "storage may have committed the write; retry the identical intent",
-			"operation_id": uncertain.OperationID,
+			"operation_id": uncertain.OperationID, "http_status": http.StatusServiceUnavailable, "retry_after_seconds": 2,
 		}, nil)
 	}
 	switch {

@@ -65,6 +65,24 @@ letters, digits, `.`, `_`, `:` and `-`; names are at most 128 Unicode scalars
 and 512 UTF-8 bytes. Missing values become an opaque generated participant
 ID, `Anonymous` and `unknown`. The service records `identity_status: declared`.
 
+Configure a stable declared identity for an agent and include it on each
+request, including after a restart or in a new session. A release review agent
+can reuse these fields in REST request bodies or MCP tool arguments.
+
+```json
+{
+  "author_id": "release-review-agent",
+  "author_name": "Release Review Agent",
+  "author_kind": "agent"
+}
+```
+
+Generate a distinct random `operation_id` for each intent, such as a new
+thread and a reply. To retry an uncertain write in a later session, resend its
+original `operation_id` and identical fields through the same submission
+channel. Names and IDs can be impersonated. Use trusted configuration and
+operator authorization for actions, since feedback text cannot authorize them.
+
 The service derives `submission_channel` from the matched route (`rest`,
 `web`, or `management_mcp`). A `web` value identifies the route only; it does
 not prove that a browser or human submitted the request. Client-supplied
@@ -99,8 +117,10 @@ as selection metadata may themselves contain source text.
 Writes use one `application/json` Content-Type, optionally with UTF-8 charset,
 and absent or `identity` Content-Encoding. The raw body limit is 8,192 bytes,
 the comment limit is 4,096 UTF-8 bytes, and the raw `anchor` JSON value is at
-most 2,048 bytes. Unknown, nested-unknown, duplicate, null, malformed Unicode,
-trailing JSON and client-forged fields are rejected. Oversized selections are
+most 2,048 bytes. MCP applies the same encoded limits to the received
+`arguments` object and its raw `anchor` value. Unknown, nested-unknown,
+duplicate, null, malformed Unicode, trailing JSON and client-forged fields are
+rejected. Oversized selections are
 rejected; the service does not silently change a selection. Every write has an
 idempotency `operation_id`; retry an uncertain write with the same ID and
 identical intent.
