@@ -4,7 +4,7 @@
   const shell = document.getElementById("review-shell");
   if (!shell) return;
 
-  const frame = document.getElementById("artifact-frame");
+  let frame = document.getElementById("artifact-frame");
   const panel = document.getElementById("comments-panel");
   const workspace = panel.parentElement;
   const toggle = document.getElementById("comments-toggle");
@@ -39,6 +39,20 @@
   const quoteEntry = document.getElementById("quote-entry");
   const quoteInput = document.getElementById("quote-input");
   const quoteError = document.getElementById("quote-error");
+  const viewedRevision = document.getElementById("viewed-revision");
+  const latestRevision = document.getElementById("latest-revision");
+  const latestLink = document.getElementById("latest-link");
+  const latestButton = document.getElementById("open-latest");
+  const updateNotice = document.getElementById("revision-update");
+  const dismissUpdate = document.getElementById("dismiss-update");
+  const revisionStatus = document.getElementById("revision-announcement");
+  const returnDiscussion = document.getElementById("return-discussion");
+  const sentDiscussion = document.getElementById("sent-discussion");
+  const allDiscussions = document.getElementById("all-discussions");
+  const switchPrompt = document.getElementById("revision-switch");
+  const stayButton = document.getElementById("stay-revision");
+  const keepButton = document.getElementById("keep-work");
+  const discardButton = document.getElementById("discard-work");
 
   const state = {
     context: readContext(shell),
@@ -60,6 +74,9 @@
     commentRequest: null,
     projectionGesture: null,
     quoteInputs: new Map(),
+    parkedSelections: new Map(),
+    discussions: new Map(),
+    includeOtherRevisions: false,
     markdownSelectionToken: shell.dataset.format === "text/markdown" ? shell.dataset.selectionToken : "",
     markdownSelectionPort: null,
     markdownConfirmation: null,
@@ -162,10 +179,14 @@
     return payload;
   }
 
-  function openPanel() {
+  function showPanel() {
     panel.hidden = false;
     workspace.classList.add("panel-open");
     toggle.setAttribute("aria-expanded", "true");
+  }
+
+  function openPanel() {
+    showPanel();
     document.getElementById("close-panel").focus();
     refreshFeedback();
     if (sourceDetails && state.context.format !== "text/markdown") loadProjectionFiles();
@@ -181,7 +202,9 @@
   toggle.addEventListener("click", () => panel.hidden ? openPanel() : closePanel());
   document.getElementById("close-panel").addEventListener("click", closePanel);
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !panel.hidden) closePanel();
+    if (event.key !== "Escape") return;
+    if (pendingSwitch) stayButton.click();
+    else if (!panel.hidden) closePanel();
   });
 
   function threadLabel(thread) {
@@ -200,6 +223,174 @@
   function sameRevision(left, right) {
     return left && right && left.artifactId === right.artifactId && left.revisionId === right.revisionId;
   }
+
+  const revisionID = /^[a-f0-9]{32}$/;
+  const stablePath = context => `/p/${encodeURIComponent(context.project)}/${encodeURIComponent(context.artifact)}/`;
+  const pinnedPath = (context, id) => `/_aidrop/revisions/${encodeURIComponent(context.project)}/${encodeURIComponent(context.artifact)}/${id}/preview/`;
+
+  const focusInterval = 15_000;
+  const checkTimeout = 5_000;
+  const failureDelays = [120_000, 240_000, 480_000, 900_000];
+  const dismissedUpdates = new Set();
+  const knownRevisions = new Map();
+  let metadataSequence = 0;
+  let latest;
+  let metadataTimer;
+  let metadataRequest;
+
+  function dismissKey() {
+    return `aidrop.update.${state.context.artifactId}.${latest?.id}`;
+  }
+
+  function updateDismissed() {
+    const key = dismissKey();
+    try { if (sessionStorage.getItem(key)) return true; } catch (_) {}
+    return dismissedUpdates.has(key);
+  }
+
+  function announceRevision(message) {
+    if (revisionStatus && revisionStatus.textContent !== message) revisionStatus.textContent = message;
+  }
+
+  function renderRevision() {
+    if (!viewedRevision) return;
+    const selected = state.context;
+    const viewed = `Viewing revision ${selected.revisionId}`;
+    if (viewedRevision.textContent !== viewed) viewedRevision.textContent = viewed;
+    latestLink.href = stablePath(selected);
+    const available = !!latest?.id && !latest.replaced && !latest.missing;
+    const different = available && latest.id !== selected.revisionId;
+    const currentObservation = !latest?.failed && (!different || latest.checkedAt >= knownRevisions.get(quoteKey(selected)));
+    const focused = document.activeElement;
+    latestButton.hidden = !different && focused !== latestButton;
+    latestButton.setAttribute("aria-disabled", String(!different));
+    const action = currentObservation ? "Open latest revision" : "Open last known revision";
+    if (latestButton.textContent !== action) latestButton.textContent = action;
+    const label = latest?.replaced ? "This artifact was replaced. Open the stable latest link to discover it." :
+      latest?.missing ? "Latest unknown · artifact unavailable" :
+      !currentObservation ? (available ? `Latest unknown · last observed ${latest.id}` : "Latest unknown · check failed") :
+      available ? `Latest observed ${latest.id}` : "Latest unknown";
+    if (latestRevision.textContent !== label) latestRevision.textContent = label;
+    const showNotice = different && currentObservation && !updateDismissed();
+    updateNotice.hidden = !showNotice && focused !== dismissUpdate;
+    updateNotice.firstElementChild.hidden = !showNotice;
+    returnDiscussion.hidden = !state.discussions.has(selected.artifactId);
+  }
+
+  function retryAfterDelay(value, now) {
+    if (!value) return 0;
+    const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+    return Number.isFinite(delay) ? Math.max(0, delay) : 0;
+  }
+
+  function scheduleMetadata(wake = false) {
+    clearTimeout(metadataTimer);
+    if (!latest || metadataRequest || document.hidden) return;
+    const due = wake ? Math.min(latest.due, latest.lastAttempt + focusInterval) : latest.due;
+    const now = Date.now();
+    const delay = Math.max(0, Math.max(due, latest.backoffUntil) - now);
+    // Browser timer delays are signed 32-bit integers. Recheck long Retry-After deadlines.
+    metadataTimer = setTimeout(() => {
+      if (Date.now() >= latest.backoffUntil) checkMetadata();
+      else scheduleMetadata();
+    }, Math.min(delay, 2_147_483_647));
+  }
+
+  async function checkMetadata() {
+    if (!latest || metadataRequest || document.hidden) return;
+    const observation = latest;
+    const {project, artifact, artifactId} = state.context;
+    const request = new AbortController();
+    const sequence = ++metadataSequence;
+    metadataRequest = request;
+    observation.lastAttempt = Date.now();
+    const timeout = setTimeout(() => request.abort(), checkTimeout);
+    let response;
+    try {
+      response = await fetch(`/_aidrop/meta/${encodeURIComponent(project)}/${encodeURIComponent(artifact)}`, {
+        credentials: "omit", cache: "no-store", redirect: "error", signal: request.signal,
+        headers: observation.etag ? {"If-None-Match": observation.etag} : {},
+      });
+      if (observation !== latest) return;
+      if (response.status !== 304 || !observation.etag) {
+        if (!response.ok) throw new Error("Latest metadata unavailable");
+        const identity = await response.json();
+        if (observation !== latest) return;
+        if (request.signal.aborted) throw new Error("Latest metadata timeout");
+        if (!revisionID.test(identity.artifact_id) || !revisionID.test(identity.latest_revision_id)) throw new Error("Invalid latest metadata");
+        if (identity.artifact_id !== artifactId) {
+          observation.replaced = true;
+          observation.etag = "";
+          throw new Error("Artifact replaced");
+        }
+        observation.id = identity.latest_revision_id;
+        observation.etag = response.headers.get("ETag") || "";
+      }
+      observation.checkedAt = sequence;
+      const observedKey = quoteKey({artifactId, revisionId: observation.id});
+      knownRevisions.set(observedKey, Math.min(knownRevisions.get(observedKey) ?? sequence, sequence));
+      observation.missing = false;
+      observation.failed = false;
+      observation.failures = 0;
+      observation.backoffUntil = 0;
+      observation.due = Date.now() + 60_000 * (0.9 + 0.2 * Math.random());
+      const announce = observation.id !== observation.announcedId;
+      renderRevision();
+      if (announce && !updateNotice.firstElementChild.hidden) {
+        observation.announcedId = observation.id;
+        announceRevision(`Newer revision available: ${observation.id}.`);
+      } else if (revisionStatus.textContent.startsWith("The latest revision could not be checked.")) {
+        announceRevision("Latest check recovered.");
+      }
+    } catch (_) {
+      if (observation !== latest) return;
+      observation.failed = true;
+      observation.missing = response?.status === 404;
+      if (observation.missing) observation.etag = "";
+      const now = Date.now();
+      const delay = failureDelays[Math.min(observation.failures++, failureDelays.length - 1)];
+      observation.due = now + Math.max(delay, retryAfterDelay(response?.headers.get("Retry-After"), now));
+      observation.backoffUntil = observation.due;
+      renderRevision();
+      announceRevision(observation.replaced ? "This artifact was replaced. Rediscover it with the stable latest link." :
+        "The latest revision could not be checked. The viewed revision is unchanged.");
+    } finally {
+      clearTimeout(timeout);
+      metadataRequest = null;
+      scheduleMetadata();
+    }
+  }
+
+  function observeArtifact(previous) {
+    if (!viewedRevision) return;
+    const key = quoteKey(state.context);
+    // A check begun before we knew this revision existed can only report a prior observation.
+    if (!knownRevisions.has(key)) knownRevisions.set(key, metadataSequence + 1);
+    if (previous?.artifactId !== state.context.artifactId) {
+      latest = state.context.artifactId ? {due: Date.now(), lastAttempt: -Infinity, backoffUntil: 0, failures: 0} : null;
+      metadataRequest?.abort();
+      scheduleMetadata();
+    } else if (latest?.checkedAt < knownRevisions.get(key)) {
+      scheduleMetadata(true);
+    }
+    renderRevision();
+  }
+
+  window.addEventListener("focus", () => scheduleMetadata(true));
+  document.addEventListener("visibilitychange", () => scheduleMetadata(true));
+  dismissUpdate?.addEventListener("click", () => {
+    if (updateNotice.firstElementChild.hidden) {
+      viewedRevision.focus();
+      return;
+    }
+    const key = dismissKey();
+    dismissedUpdates.add(key);
+    try { sessionStorage.setItem(key, "1"); } catch (_) {}
+    (latestButton.hidden ? viewedRevision : latestButton).focus();
+    renderRevision();
+    announceRevision("Update notice dismissed. The latest revision is still available.");
+  });
+  for (const control of [latestButton, dismissUpdate]) control?.addEventListener("blur", () => queueMicrotask(renderRevision));
 
   const utf8Bytes = value => new TextEncoder().encode(value).length;
   const quoteKey = context => `${context.artifactId}:${context.revisionId}`;
@@ -253,6 +444,7 @@
     try {
       const summary = await readJSON(`${restBase(selected)}/summary?revision_id=${encodeURIComponent(selected.revisionId)}`);
       if (generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      if (summary.artifact_id !== selected.artifactId) throw new Error("This artifact has been replaced.");
       document.getElementById("revision-summary").textContent = `${summary.thread_count} threads · ${summary.comment_count} comments on ${formatRevision(state.context)}.`;
       await loadThreadsPage(selected, generation);
     } catch (error) {
@@ -269,9 +461,11 @@
     state.threadRequest = request;
     moreThreads.setAttribute("aria-disabled", "true");
     try {
-      const url = `${restBase(selected)}/threads?revision_id=${encodeURIComponent(selected.revisionId)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+      const filter = state.includeOtherRevisions ? "" : `&revision_id=${encodeURIComponent(selected.revisionId)}`;
+      const url = `${restBase(selected)}/threads?limit=50${filter}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
       const page = await readJSON(url);
       if (state.threadRequest !== request || generation !== state.feedbackGeneration || !sameRevision(selected, state.context)) return;
+      if (page.artifact_id !== selected.artifactId) throw new Error("This artifact has been replaced.");
       for (const item of page.threads || []) updateThreadButton(item);
       state.threadCursor = page.next_cursor || null;
       moreThreads.hidden = !state.threadCursor;
@@ -296,6 +490,17 @@
     if (state.threadCursor) loadThreadsPage({...state.context}, state.feedbackGeneration);
   });
 
+  allDiscussions.addEventListener("click", () => {
+    state.includeOtherRevisions = !state.includeOtherRevisions;
+    renderDiscussionFilter();
+    refreshFeedback();
+  });
+
+  function renderDiscussionFilter() {
+    allDiscussions.setAttribute("aria-pressed", String(state.includeOtherRevisions));
+    document.getElementById("thread-list-title").textContent = state.includeOtherRevisions ? "Comments across revisions" : "Comments on this revision";
+  }
+
   function updateThreadButton(item) {
     const thread = item.thread;
     let button = threadList.querySelector(`[data-thread-id="${CSS.escape(thread.thread_id)}"]`);
@@ -308,13 +513,23 @@
       threadList.append(button);
     }
     button.firstElementChild.textContent = threadLabel(thread);
-    button.lastElementChild.textContent = `${thread.state} · ${item.comment_count} comments`;
-    button.onclick = () => openThread(thread);
+    const otherRevision = thread.revision_id !== state.context.revisionId;
+    button.lastElementChild.textContent = `${thread.state} · ${item.comment_count} comments${otherRevision ? ` · revision ${thread.revision_id}` : ""}`;
+    button.onclick = () => {
+      if (otherRevision) {
+        openDiscussion({context: state.context, thread}, button);
+      } else {
+        cancelRevisionNavigation();
+        openThread(thread);
+      }
+    };
   }
 
-  async function openThread(thread, keepSentReplies = false) {
+  async function openThread(thread, keepSentReplies = false, focusHeading = false) {
     state.selectedThread = thread;
     const selected = {...state.context};
+    state.discussions.set(selected.artifactId, {context: selected, thread});
+    renderRevision();
     const generation = ++state.commentGeneration;
     state.commentRequest = null;
     moreComments.disabled = false;
@@ -333,6 +548,7 @@
     }
     state.commentCursor = null;
     moreComments.hidden = true;
+    if (focusHeading) document.getElementById("thread-title").focus();
     await loadCommentsPage(thread, selected, generation);
   }
 
@@ -346,6 +562,7 @@
       const url = `${restBase(selected)}/threads/${encodeURIComponent(thread.thread_id)}/comments?revision_id=${encodeURIComponent(thread.revision_id)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
       const page = await readJSON(url);
       if (state.commentRequest !== request || generation !== state.commentGeneration || !sameRevision(selected, state.context) || state.selectedThread?.thread_id !== thread.thread_id) return;
+      if (page.artifact_id !== selected.artifactId) throw new Error("This artifact has been replaced.");
       commentList.querySelector(".comments-load-error")?.remove();
       for (const item of page.comments || []) addComment(item);
       state.commentCursor = page.next_cursor || null;
@@ -420,6 +637,7 @@
       operationId: id,
       mode,
       threadId: thread ? thread.thread_id : "",
+      thread,
       context,
       anchor: anchor || {type: "revision_only"},
       author: captureAuthor(),
@@ -477,6 +695,7 @@
     const draft = state.drafts.find(item => item.id === state.activeDraftId);
     draftSection.hidden = !draft;
     if (!draft) return;
+    document.getElementById("open-draft-revision").hidden = sameRevision(draft.context, state.context);
     if (draftBody.value !== draft.body) draftBody.value = draft.body;
     showDraftBodyLimit(draft.body);
     const quote = draft.anchor?.live_hint?.quote ?? draft.anchor?.stored_projection?.quote ?? draft.anchor?.markdown_source?.quote ?? draft.anchor?.markdown_rendered?.quote;
@@ -584,7 +803,7 @@
     if (pending.anchor.type === "live_hint" && (quoteInput.value !== pending.anchor.live_hint.quote || quoteProblem(quoteInput.value))) return;
     if (hasPendingStoredProjection()) {
       const source = pending.anchor.stored_projection;
-      if (!state.projection || source.file_path !== state.projection.file_path || source.file_sha256 !== state.projection.file_sha256) {
+      if (!pending.restored && (!state.projection || source.file_path !== state.projection.file_path || source.file_sha256 !== state.projection.file_sha256)) {
         showSelectionUnavailable("The stored source changed. Select text again or comment on the revision.");
         return;
       }
@@ -686,44 +905,198 @@
     }
   });
 
-  async function fetchContext(pathname) {
-    const response = await fetch(pathname, {credentials: "omit", cache: "no-store", redirect: "error"});
-    if (!response.ok) throw new Error(`The linked artifact returned ${response.status}.`);
+  async function fetchContext(pathname, signal) {
+    const response = await fetch(pathname, {credentials: "omit", cache: "no-store", redirect: "error", signal});
+    if (!response.ok) throw new Error(`The requested revision is unavailable (${response.status}).`);
     const html = await response.text();
     const documentValue = new DOMParser().parseFromString(html, "text/html");
     const element = documentValue.getElementById("review-shell");
     if (!element) throw new Error("This link does not open a supported artifact preview.");
     const next = readContext(element);
-    if (!next.project || !next.artifact || !next.artifactId || !next.revisionId || !next.contentURL || !next.revisionURL) {
+    if (!next.project || !next.artifact || !revisionID.test(next.artifactId) || !revisionID.test(next.revisionId) ||
+        next.revisionURL !== pinnedPath(next, next.revisionId) ||
+        next.contentURL !== next.revisionURL.replace(/\/preview\/$/, "/content/")) {
       throw new Error("The linked preview did not provide a complete pinned revision.");
     }
     return next;
   }
 
-  async function navigateToSuggestion(push) {
-    const pathname = state.pendingNavigation;
-    if (!pathname) return;
-    document.getElementById("open-linked-artifact").disabled = true;
+  let pendingSwitch;
+  let navigation;
+
+  function cancelRevisionNavigation() {
+    pendingSwitch = null;
+    if (switchPrompt) switchPrompt.hidden = true;
+    navigation?.controller.abort();
+    navigation = null;
+  }
+
+  function departureWork() {
+    const drafts = state.drafts.filter(draft => sameRevision(draft.context, state.context));
+    const key = quoteKey(state.context);
+    const quote = state.quoteInputs.get(key) || "";
+    const selection = state.pendingSelection.status === "available" ? state.pendingSelection : null;
+    return {drafts, key, quote, selection};
+  }
+
+  function beginRevisionSwitch(target) {
+    cancelRevisionNavigation();
+    const work = departureWork();
+    if (!work.drafts.length && !work.quote && !work.selection) {
+      navigate(target);
+      return;
+    }
+    pendingSwitch = target;
+    document.getElementById("revision-switch-details").textContent =
+      `Open revision ${target.expected.revisionId} from its start page. Embedded form state may reset. Kept drafts and quotes stay with the revision where you started them.`;
+    document.getElementById("copy-work").hidden = !work.quote && !work.selection && !work.drafts.some(draft => draft.body);
+    discardButton.hidden = work.drafts.some(draft => draft.inFlight || draft.pendingIntent);
+    switchPrompt.hidden = false;
+    stayButton.focus();
+  }
+
+  async function navigate(target, discard = false) {
+    const start = state.context;
+    const work = discard ? departureWork() : null;
+    const draftSnapshots = work?.drafts.map(draft => ({draft, body: draft.body, operationId: draft.operationId}));
+    const request = {controller: new AbortController(), target};
+    navigation = request;
+    if (target.expected) announceRevision(`Opening revision ${target.expected.revisionId}…`);
     try {
-      const next = await fetchContext(pathname);
-      if (push) history.pushState({reviewShell: true, context: {...next}}, "", pathname);
-      applyContext(next);
-      state.pendingNavigation = "";
-      navigationSuggestion.hidden = true;
-      setStatus(`Showing ${formatRevision(state.context)}. Existing drafts retain their original revision.`);
+      const next = await fetchContext(target.path, request.controller.signal);
+      if (navigation !== request || state.context !== start) return;
+      if (target.expected && (!sameRevision(next, target.expected) || next.revisionURL !== target.path ||
+          (latest?.replaced && target.latest))) {
+        throw new Error("The selected revision no longer matches this artifact. Use the stable latest link to rediscover it.");
+      }
+      if (!target.expected && stablePath(next) !== target.path) throw new Error("The linked artifact did not match the requested destination.");
+
+      const focused = document.activeElement;
+      const returnFocus = focused === target.trigger || switchPrompt?.contains(focused);
+      const wasEditing = !panel.hidden && panel.contains(focused);
+      if (work) {
+        const current = departureWork();
+        if (work.quote === current.quote) state.quoteInputs.delete(work.key);
+        if (work.selection === current.selection && work.quote === current.quote) setPendingSelection({status: "idle"});
+        for (const {draft, body, operationId} of draftSnapshots) {
+          if (draft.body !== body || draft.operationId !== operationId || draft.pendingIntent || draft.inFlight) continue;
+          if (draft.anchor.type === "live_hint" && work.quote !== current.quote) continue;
+          state.drafts = state.drafts.filter(item => item !== draft);
+          if (state.activeDraftId === draft.id) state.activeDraftId = "";
+        }
+        renderDrafts();
+      }
+      history.pushState({reviewShell: true, context: {...next}}, "", target.path);
+      applyContext(next, !!target.expected);
+      if (target.thread && (!wasEditing || returnFocus)) {
+        showPanel();
+        openThread(target.thread, false, returnFocus);
+      } else if (returnFocus && target.expected) {
+        viewedRevision.focus();
+      }
       refreshFeedback();
+      if (target.expected) announceRevision("Revision opened. Kept drafts still send to their original revision.");
+      else setStatus(`Showing ${formatRevision(next)}. Existing drafts retain their original revision.`);
     } catch (error) {
-      setStatus(error.message);
+      if (navigation !== request) return;
+      if (target.expected) announceRevision(`${error.message} Still viewing revision ${start.revisionId}.`);
+      else setStatus(error.message);
     } finally {
-      document.getElementById("open-linked-artifact").disabled = false;
+      if (navigation === request) navigation = null;
     }
   }
 
-  function applyContext(next) {
+  function openPinned(context, id, trigger, thread = null, isLatest = false) {
+    if (!revisionID.test(id)) return;
+    const expected = {...context, revisionId: id};
+    beginRevisionSwitch({path: pinnedPath(context, id), expected, trigger, thread, latest: isLatest});
+  }
+
+  function openDiscussion({context, thread}, trigger) {
+    if (sameRevision({...context, revisionId: thread.revision_id}, state.context)) {
+      cancelRevisionNavigation();
+      const wasHidden = panel.hidden;
+      showPanel();
+      openThread(thread, false, true);
+      if (wasHidden) refreshFeedback();
+      return;
+    }
+    openPinned(context, thread.revision_id, trigger, thread);
+  }
+
+  latestButton?.addEventListener("click", () => {
+    if (latestButton.getAttribute("aria-disabled") !== "true") openPinned(state.context, latest.id, latestButton, null, true);
+  });
+  returnDiscussion?.addEventListener("click", () => {
+    const discussion = state.discussions.get(state.context.artifactId);
+    if (discussion) openDiscussion(discussion, returnDiscussion);
+  });
+  document.getElementById("open-draft-revision").addEventListener("click", event => {
+    const draft = state.drafts.find(item => item.id === state.activeDraftId);
+    if (draft) openPinned(draft.context, draft.context.revisionId, event.currentTarget);
+  });
+  stayButton?.addEventListener("click", () => {
+    const trigger = pendingSwitch?.trigger;
+    cancelRevisionNavigation();
+    (trigger?.isConnected && !trigger.hidden ? trigger : viewedRevision).focus();
+  });
+  document.getElementById("finish-work")?.addEventListener("click", () => {
+    cancelRevisionNavigation();
+    if (panel.hidden) openPanel();
+    const {drafts, quote, selection} = departureWork();
+    const draft = drafts.find(item => item.id === state.activeDraftId) || drafts[0];
+    if (draft) {
+      state.activeDraftId = draft.id;
+      renderDrafts();
+      renderDraft();
+    }
+    if (draft?.needsReconfirmation || (!draft && quote)) quoteInput.focus();
+    else if (draft) draftBody.focus();
+    else if (selection) confirmSelection.focus();
+  });
+  document.getElementById("copy-work")?.addEventListener("click", async () => {
+    const {drafts, quote, selection} = departureWork();
+    const text = [...drafts.map(draft => draft.body), quote || selection?.quote].filter(Boolean).join("\n\n");
+    if (!text) return;
+    const target = pendingSwitch;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (target === pendingSwitch) announceRevision("Unsent text copied.");
+    } catch (_) {
+      if (target === pendingSwitch) announceRevision("Clipboard unavailable. Choose Finish here to select and copy your text.");
+    }
+  });
+  for (const button of [keepButton, discardButton]) {
+    button?.addEventListener("click", () => {
+      const target = pendingSwitch;
+      if (!target) return;
+      const discard = button === discardButton;
+      if (discard && departureWork().drafts.some(draft => draft.inFlight || draft.pendingIntent)) {
+        announceRevision("A saved send must be kept while its result is pending.");
+        discardButton.hidden = true;
+        keepButton.focus();
+        return;
+      }
+      cancelRevisionNavigation();
+      (target.trigger?.isConnected && !target.trigger.hidden ? target.trigger : viewedRevision).focus();
+      navigate(target, discard);
+    });
+  }
+
+  function applyContext(next, replacePreview = false) {
+    const previous = state.context;
+    const previousKey = quoteKey(previous);
+    const pending = state.pendingSelection;
+    if (pending.status === "available" && ["live_hint", "stored_projection"].includes(pending.anchor.type)) {
+      state.parkedSelections.set(previousKey, {...pending, restored: true});
+    } else {
+      state.parkedSelections.delete(previousKey);
+    }
     state.markdownSelectionToken = "";
     retireMarkdownSelection();
     state.context = next;
-    setPendingSelection({status: "idle"});
+    const restored = state.parkedSelections.get(quoteKey(next));
+    setPendingSelection(restored?.context.sourceSha256 === next.sourceSha256 ? restored : {status: "idle"});
     showQuoteForContext();
     state.projectionGesture = null;
     state.pendingNavigation = "";
@@ -745,7 +1118,15 @@
       contentURL.hash = `aidrop-review-selection-${state.markdownSelectionToken}`;
     }
     shell.dataset.selectionToken = state.markdownSelectionToken;
-    frame.contentWindow.location.replace(contentURL.href);
+    if (replacePreview) {
+      // The departing document must not remain visible under the newly selected revision.
+      const departingFrame = frame;
+      frame = departingFrame.cloneNode(false);
+      frame.src = contentURL.href;
+      departingFrame.replaceWith(frame);
+    } else {
+      frame.contentWindow.location.replace(contentURL.href);
+    }
     document.title = `${next.artifact} · ${next.project} · AI Drop`;
     const projectLink = document.getElementById("project-link");
     if (projectLink) {
@@ -767,6 +1148,8 @@
       projectionMeta.textContent = "";
     }
     state.selectedThread = null;
+    state.includeOtherRevisions = false;
+    renderDiscussionFilter();
     state.commentGeneration += 1;
     state.feedbackGeneration += 1;
     state.commentRequest = null;
@@ -774,15 +1157,24 @@
     moreComments.disabled = false;
     moreThreads.removeAttribute("aria-disabled");
     threadDetail.hidden = true;
-    if (sourceDetails && !panel.hidden && next.format !== "text/markdown") loadProjectionFiles();
+    if (sourceDetails && !panel.hidden && next.format !== "text/markdown" && !hasPendingStoredProjection()) loadProjectionFiles();
+    renderDraft();
+    observeArtifact(previous);
   }
 
-  document.getElementById("open-linked-artifact").addEventListener("click", () => navigateToSuggestion(true));
+  document.getElementById("open-linked-artifact").addEventListener("click", event => {
+    const path = state.pendingNavigation;
+    if (!path) return;
+    cancelRevisionNavigation();
+    navigate({path, trigger: event.currentTarget});
+  });
   document.getElementById("dismiss-navigation").addEventListener("click", () => {
+    if (navigation?.target.path === state.pendingNavigation) cancelRevisionNavigation();
     state.pendingNavigation = "";
     navigationSuggestion.hidden = true;
   });
   window.addEventListener("popstate", event => {
+    cancelRevisionNavigation();
     const next = contextFromHistory(event.state);
     if (!next) {
       if (/^\/p\/[a-z0-9-]+\/[a-z0-9-]+\/$/.test(location.pathname)) {
@@ -790,7 +1182,7 @@
       }
       return;
     }
-    applyContext(next);
+    applyContext(next, next.artifactId === state.context.artifactId && !sameRevision(next, state.context));
     setStatus(`Showing ${formatRevision(state.context)}. Existing drafts retain their original revision.`);
     refreshFeedback();
   });
@@ -822,7 +1214,13 @@
         option.textContent = "No supported HTML source files";
         sourceFile.append(option);
       }
-      if ((page.files || []).length) await loadProjection();
+      if ((page.files || []).length) {
+        if (hasPendingStoredProjection() && state.pendingSelection.restored) {
+          projectionMeta.textContent = "The saved selection is ready for confirmation. Load stored text to select again.";
+        } else {
+          await loadProjection();
+        }
+      }
       else projectionMeta.textContent = "Saved text is unavailable. Paste or type an unverified quote, or comment on this revision.";
     } catch (error) {
       if (generation !== state.projectionGeneration || !sameRevision(selected, state.context)) return;
@@ -1091,6 +1489,17 @@
     if (currentRevision) refreshFeedback(state.context, true);
     const sent = isReply ? "Reply sent" : "Comment sent";
     feedbackStatus.textContent = `${sent} to ${formatRevision(intent.context)}.`;
+    if (result?.thread_id) {
+      const thread = {
+        thread_id: result.thread_id, revision_id: intent.context.revisionId,
+        state: result.state, context: {anchor: intent.anchor},
+      };
+      sentDiscussion.hidden = currentRevision && isReply;
+      sentDiscussion.onclick = () => openDiscussion({
+        context: intent.context,
+        thread: isReply && draft.thread ? draft.thread : thread,
+      }, sentDiscussion);
+    }
   }
 
   sendButton.addEventListener("click", sendActiveDraft);
@@ -1102,4 +1511,5 @@
 
   refreshContextHint();
   showQuoteForContext();
+  observeArtifact();
 })();

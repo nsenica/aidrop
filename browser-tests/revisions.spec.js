@@ -321,3 +321,192 @@ test('standalone viewers explain the disabled base URL while the legacy embed st
     expect(await image.evaluate((img) => img.naturalWidth)).toBe(0);
   }
 });
+
+test('latest checks coalesce on the visible tab and only transfer metadata', async ({ page, request }, testInfo) => {
+  const slug = 'metadata-cadence';
+  const base = `/p/${project}/${slug}/`;
+  const metaPath = `/_aidrop/meta/${project}/${slug}`;
+  const first = await publish(request, 'POST', '# R1\n\n```mermaid\ngraph TD; A-->B\n```', undefined,
+    `/api/v1/projects/${project}/artifacts/${slug}`, 'text/markdown');
+  expect(first.status()).toBe(201);
+  const r1 = await first.json();
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.addInitScript(() => {
+    window.testTab = { hidden: false, jitter: 0 };
+    Object.defineProperty(document, 'hidden', { get: () => window.testTab.hidden });
+    Math.random = () => window.testTab.jitter;
+  });
+
+  const requests = [];
+  const checks = [];
+  page.on('request', outgoing => requests.push(new URL(outgoing.url()).pathname));
+  page.on('response', response => {
+    if (new URL(response.url()).pathname !== metaPath) return;
+    checks.push({
+      status: response.status(),
+      conditional: response.request().headers()['if-none-match'] ?? '',
+      bytes: Number(response.headers()['content-length'] || 0),
+      networkMs: response.request().timing().responseStart,
+    });
+  });
+  const visibility = (hidden, storm = false) => page.evaluate(({ hidden, storm }) => {
+    window.testTab.hidden = hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+    if (storm) for (let i = 0; i < 10; i++) window.dispatchEvent(new Event('focus'));
+  }, { hidden, storm });
+
+  await page.goto(base);
+  await page.clock.runFor(1);
+  await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${r1.revision_id}`);
+  await expect(page.frameLocator('#artifact-frame').locator('svg')).toBeVisible();
+  expect(checks).toHaveLength(1);
+  requests.length = 0;
+
+  await page.clock.runFor(53_998);
+  expect(checks).toHaveLength(1);
+  await page.evaluate(() => { window.testTab.jitter = 0.99999; });
+  await page.clock.runFor(2);
+  await expect.poll(() => checks.length).toBe(2);
+  await page.clock.runFor(65_998);
+  expect(checks).toHaveLength(2);
+  await page.clock.runFor(2);
+  await expect.poll(() => checks.length).toBe(3);
+
+  await page.clock.runFor(14_997);
+  await visibility(false, true);
+  expect(checks).toHaveLength(3);
+  await page.clock.runFor(3);
+  await expect.poll(() => checks.length).toBe(4);
+  await visibility(true, true);
+  await page.clock.runFor(180_000);
+  expect(checks).toHaveLength(4);
+  await visibility(false, true);
+  await page.clock.runFor(1);
+  await expect.poll(() => checks.length).toBe(5);
+
+  expect(requests).toEqual(Array(4).fill(metaPath));
+  expect(checks.map(check => check.status)).toEqual([200, 304, 304, 304, 304]);
+  expect(checks[0].bytes).toBeGreaterThan(0);
+  expect(checks.slice(1).map(check => check.bytes)).toEqual([0, 0, 0, 0]);
+  expect(checks.slice(1).every(check => check.conditional === `"${r1.revision_id}"`)).toBe(true);
+  await testInfo.attach('latest-check-observations', { body: JSON.stringify(checks), contentType: 'application/json' });
+});
+
+test('metadata times out and backs off through overload, offline and recovery', async ({ page, request, context }) => {
+  const slug = 'metadata-backoff';
+  const metaPath = `/_aidrop/meta/${project}/${slug}`;
+  const first = await publish(request, 'POST', '<h1>Held R1</h1>', undefined,
+    `/api/v1/projects/${project}/artifacts/${slug}`, 'text/html');
+  expect(first.status()).toBe(201);
+  const r1 = await first.json();
+  const start = new Date('2026-01-01T00:00:00Z');
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(new Date(start.getTime() + 1000));
+  await page.addInitScript(() => {
+    window.metadataSettled = 0;
+    const fetchResource = window.fetch;
+    window.fetch = (...args) => {
+      const request = fetchResource(...args);
+      if (!String(args[0]).startsWith('/_aidrop/meta/')) return request;
+      window.metadataStartedAt = Date.now();
+      return request.finally(() => {
+        window.metadataSettled++;
+        window.metadataSettledAt = Date.now();
+      });
+    };
+  });
+  let attempts = 0;
+  let releaseSlow;
+  const slow = new Promise(resolve => { releaseSlow = resolve; });
+  await page.route(metaPath, async route => {
+    attempts++;
+    if (attempts === 1) {
+      await slow;
+      await route.continue().catch(() => {});
+    } else if (attempts === 2) {
+      await route.fulfill({ status: 429, headers: { 'Retry-After': '3' } });
+    } else if (attempts === 3) {
+      await route.fulfill({ status: 503 });
+    } else if (attempts === 5) {
+      await route.fulfill({ status: 429, headers: { 'Retry-After': '960' } });
+    } else if (attempts === 6) {
+      const now = await page.evaluate(() => Date.now());
+      await route.fulfill({ status: 503, headers: { 'Retry-After': new Date(now + 1_200_000).toUTCString() } });
+    } else {
+      await route.continue();
+    }
+  });
+
+  await page.goto(`/p/${project}/${slug}/`);
+  await page.clock.runFor(1);
+  await expect.poll(() => attempts).toBe(1);
+  const latestStatus = page.locator('#latest-revision');
+  const announcement = page.locator('#revision-announcement');
+  await expect(latestStatus).toHaveText('Latest unknown');
+  const untilTimeout = await page.evaluate(() => window.metadataStartedAt + 5000 - Date.now());
+  await page.clock.runFor(untilTimeout - 1);
+  await page.evaluate(() => {
+    for (let i = 0; i < 10; i++) window.dispatchEvent(new Event('focus'));
+  });
+  expect(attempts).toBe(1);
+  await expect(announcement).toBeEmpty();
+  await page.clock.runFor(1);
+  await expect(announcement).toContainText('could not be checked');
+  releaseSlow();
+
+  const advance = async (ms, count) => {
+    const remaining = await page.evaluate(delay => window.metadataSettledAt + delay - Date.now(), ms);
+    await page.clock.runFor(remaining - 1);
+    await page.evaluate(() => {
+      for (let i = 0; i < 10; i++) window.dispatchEvent(new Event('focus'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(attempts).toBe(count - 1);
+    await page.clock.runFor(1);
+    await expect.poll(() => attempts).toBe(count);
+    await expect.poll(() => page.evaluate(() => window.metadataSettled)).toBe(count);
+  };
+  await advance(120_000, 2);
+  await advance(240_000, 3);
+  await context.setOffline(true);
+  await advance(480_000, 4);
+  await expect(latestStatus).toContainText('check failed');
+  await context.setOffline(false);
+  await advance(900_000, 5);
+  await advance(960_000, 6);
+  await advance(1_200_000, 7);
+  await expect(latestStatus).toHaveText(`Latest observed ${r1.revision_id}`);
+  await expect(page.frameLocator('#artifact-frame').getByRole('heading', { name: 'Held R1' })).toBeVisible();
+});
+
+test('delete and recreate leaves the obsolete view pinned until explicit rediscovery', async ({ page, context, request }) => {
+  const slug = 'viewer-recreate';
+  const base = `/p/${project}/${slug}/`;
+  const api = `/api/v1/projects/${project}/artifacts/${slug}`;
+  const r1 = await (await publish(request, 'POST', '<h1>Original artifact</h1>', undefined, api, 'text/html')).json();
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto(base);
+  await page.clock.runFor(1);
+  await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${r1.revision_id}`);
+  const oldLink = revisionPath(r1.revision_id, slug) + '/preview/';
+  const deleted = await request.delete(api, { headers: managementHeaders('application/json') });
+  expect(deleted.status()).toBe(204);
+  await page.clock.fastForward(66_001);
+  await expect(page.locator('#latest-revision')).toHaveText('Latest unknown · artifact unavailable');
+  const recreated = await (await publish(request, 'POST', '<h1>Replacement artifact</h1>', undefined, api, 'text/html')).json();
+  expect(recreated.artifact_id).not.toBe(r1.artifact_id);
+  await page.clock.runFor(120_000);
+  await expect(page.locator('#latest-revision')).toContainText('This artifact was replaced');
+  await expect(page.locator('#open-latest')).toBeHidden();
+  await expect(page.locator('#revision-link')).toHaveAttribute('href', oldLink);
+  await expect(page.frameLocator('#artifact-frame').getByRole('heading', { name: 'Original artifact' })).toBeVisible();
+  expect((await request.get(oldLink)).status()).toBe(404);
+
+  const popup = context.waitForEvent('page');
+  await page.getByRole('link', { name: 'Stable latest link (new tab)' }).press('Enter');
+  const rediscovered = await popup;
+  await expect(rediscovered.locator('#review-shell')).toHaveAttribute('data-artifact-id', recreated.artifact_id);
+  await expect(rediscovered.frameLocator('#artifact-frame').getByRole('heading', { name: 'Replacement artifact' })).toBeVisible();
+});

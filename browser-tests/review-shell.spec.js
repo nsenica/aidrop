@@ -1954,3 +1954,294 @@ test('local-storage failure keeps Anonymous/unknown drafting available and attri
   await expect(page.locator('#author-id')).toHaveValue(/^[a-f0-9]{32}$/);
   await context.close();
 });
+
+for (const basis of ['quote', 'saved text']) {
+  test(`P15 keeps an R1 ${basis} draft and discussion through delayed R2 and deliberate R3`, async ({ page, request }, testInfo) => {
+    const artifact = basis === 'quote' ? 'p15-quote-switch' : 'p15-saved-switch';
+    if (basis === 'quote') await page.setViewportSize({ width: 390, height: 844 });
+    const first = reviewSite('R1');
+    const r1 = await publish(request, artifact, 'POST', first);
+    const original = await postFeedback(request, artifact, r1.revision_id, r1.artifact_id, 2001, 'Original R1 discussion');
+    const second = reviewSite('R2');
+    delete second['nested/index.html'];
+    const r2 = await publish(request, artifact, 'PUT', second);
+    const r1Path = revision(artifact, r1.revision_id) + '/preview/';
+    const r2Path = revision(artifact, r2.revision_id) + '/preview/';
+    const metaPath = `/_aidrop/meta/${project}/${artifact}`;
+    const getButton = name => page.getByRole('button', { name, exact: true });
+    const key = name => getButton(name).press('Enter');
+    const preview = page.frameLocator('#artifact-frame');
+    const assertViewed = async (version, identity) => {
+      await expect(preview.getByRole('heading', { name: `Browse ${version}` })).toBeVisible();
+      await expect(page.locator('#viewed-revision')).toHaveText(`Viewing revision ${identity.revision_id}`);
+      await expect(page.locator('#revision-link')).toHaveAttribute('href', revision(artifact, identity.revision_id) + '/preview/');
+      await expect(page.locator('#latest-link')).toHaveAttribute('href', latest(artifact));
+    };
+
+    await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+    await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+    await page.goto(latest(artifact));
+    await page.clock.runFor(1);
+    await assertViewed('R2', r2);
+    await expect(page.locator('#comments-panel')).toBeHidden();
+    await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${r2.revision_id}`);
+    await key('Comments');
+    await key('Include other revisions');
+    await page.locator(`[data-thread-id="${original.thread_id}"]`).press('Enter');
+    await assertViewed('R1', r1);
+    await expect(page.getByText('Original R1 discussion')).toBeVisible();
+    await expect(page.locator('#thread-title')).toBeFocused();
+    await page.clock.runFor(15_000);
+    await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${r2.revision_id}`);
+    await expect(page.locator('#revision-update')).toBeVisible();
+    await key('Dismiss update notice');
+    await expect(getButton('Open latest revision')).toBeFocused();
+    await expect(page.locator('#revision-update')).toBeHidden();
+
+    await page.getByLabel('Name for the next draft').fill('R1 Reviewer');
+    await page.getByLabel('Kind for the next draft').selectOption('human');
+    const authorId = await page.getByLabel('Local participant ID').inputValue();
+    const quote = 'Supplied on R1 only.';
+    let savedQuote;
+    if (basis === 'quote') {
+      await page.getByLabel('Unverified quote', { exact: true }).fill(quote);
+      await key('Review quote and destination');
+    } else {
+      await page.getByText('Choose saved text', { exact: true }).press('Enter');
+      const source = page.getByRole('textbox', { name: 'Read-only stored text from index.html' });
+      await expect(source).toContainText('Browse R1');
+      await source.press('Control+Home');
+      await page.keyboard.press('Shift+End');
+      savedQuote = await page.locator('#selection-quote').textContent();
+      expect(savedQuote).toBe('Browse R1');
+    }
+    await key('Confirm context');
+    const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+    const body = `Feedback from the R1 ${basis} context.\nKeep this second line.`;
+    await composer.fill(body);
+    const draftId = await page.locator('.draft-button').getAttribute('data-draft-id');
+    if (basis === 'quote') {
+      await page.getByLabel('Unverified quote', { exact: true }).fill('Edited and still unconfirmed on R1.');
+      await key('Review quote and destination');
+    }
+    await preview.getByRole('link', { name: 'Nested page' }).press('Enter');
+    await expect(preview.getByRole('heading', { name: 'Nested page' })).toBeVisible();
+    await key('Close');
+    await reachWithKeyboard(page, getButton('Open latest revision'), 'Shift+Tab');
+    await page.keyboard.press('Enter');
+    await expect(getButton('Stay here')).toBeFocused();
+    await key('Stay here');
+    await expect(getButton('Open latest revision')).toBeFocused();
+    await key('Open latest revision');
+    await key('Finish here');
+    await expect(basis === 'quote' ? page.getByLabel('Unverified quote', { exact: true }) : composer).toBeFocused();
+
+    const held = deferred();
+    const release = deferred();
+    const previewRequested = deferred();
+    const previewRelease = deferred();
+    await page.route(r2Path, async route => {
+      const response = await route.fetch();
+      held.resolve();
+      await release.promise;
+      await route.fulfill({ response }).catch(() => {});
+    });
+    await page.route(revision(artifact, r2.revision_id) + '/content/', async route => {
+      previewRequested.resolve();
+      await previewRelease.promise;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await key('Open latest revision');
+      await key('Keep work and switch');
+      await held.promise;
+      const r3 = await publish(request, artifact, 'PUT', reviewSite('R3'));
+      const check = page.waitForResponse(response => new URL(response.url()).pathname === metaPath);
+      await page.clock.fastForward(66_001);
+      await check;
+      await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${r3.revision_id}`);
+      await expect(preview.getByRole('heading', { name: 'Nested page' })).toBeVisible();
+      await expect(page.locator('#revision-link')).toHaveAttribute('href', r1Path);
+      const departingFrame = await page.locator('#artifact-frame').elementHandle();
+      release.resolve();
+      await previewRequested.promise;
+      await expect(page.locator('#revision-link')).toHaveAttribute('href', r2Path);
+      expect(await departingFrame.evaluate(element => element.isConnected)).toBe(false);
+      await departingFrame.dispose();
+      previewRelease.resolve();
+      await assertViewed('R2', r2);
+      await expect(page.locator('#viewed-revision')).toBeFocused();
+      await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${r3.revision_id}`);
+      expect((await request.get(revision(artifact, r2.revision_id) + '/content/nested/')).status()).toBe(404);
+
+      await key('Open latest revision');
+      await assertViewed('R3', r3);
+      if (basis === 'quote') {
+        await expect(page.locator('#draft-origin')).toContainText(r1.revision_id);
+        await expect(getButton('Send')).toBeDisabled();
+        await key('Open draft revision');
+        await assertViewed('R1', r1);
+        await expect(page.getByLabel('Unverified quote', { exact: true })).toHaveValue('Edited and still unconfirmed on R1.');
+        await expect(page.locator('#selection-quote')).toHaveText('Edited and still unconfirmed on R1.');
+        await key('Confirm context');
+        await key('Open latest revision');
+        await key('Keep work and switch');
+        await assertViewed('R3', r3);
+      }
+      await expect(page.locator('.draft-button')).toHaveAttribute('data-draft-id', draftId);
+      await expect(composer).toHaveValue(body);
+      await expect(page.locator('#draft-origin')).toContainText(r1.revision_id);
+      await expect(page.locator('#draft-origin')).toContainText('R1 Reviewer (human)');
+      if (basis === 'quote') {
+        const [frameBox, panelBox] = await Promise.all([
+          page.locator('#artifact-frame').boundingBox(),
+          page.locator('#comments-panel').boundingBox(),
+        ]);
+        expect(panelBox.y).toBeGreaterThanOrEqual(frameBox.y + frameBox.height);
+        await page.locator('#draft-origin').scrollIntoViewIfNeeded();
+        await page.screenshot({ path: testInfo.outputPath('narrow-r3-r1-draft.png'), fullPage: true });
+      }
+
+      const sent = deferred();
+      const sendRelease = deferred();
+      await page.route(`**/_aidrop/review/projects/${project}/artifacts/${artifact}/feedback`, async route => {
+        const response = await route.fetch();
+        sent.resolve(route.request().postDataJSON());
+        await sendRelease.promise;
+        await route.fulfill({ response });
+      });
+      try {
+        await key('Send');
+        const intent = await sent.promise;
+        expect(intent).toMatchObject({
+          revision_id: r1.revision_id, artifact_id: r1.artifact_id,
+          author_name: 'R1 Reviewer', author_kind: 'human', author_id: authorId, body,
+        });
+        expect(intent.operation_id).toMatch(/^[a-f0-9]{32}$/);
+        if (basis === 'quote') expect(intent.anchor).toEqual({ type: 'live_hint', live_hint: { quote: 'Edited and still unconfirmed on R1.' } });
+        else expect(intent.anchor.stored_projection).toMatchObject({ quote: savedQuote, file_path: 'index.html' });
+        await key('Return to discussion');
+        await assertViewed('R1', r1);
+        await expect(page.locator('#thread-title')).toBeFocused();
+        await expect(page.getByText('Original R1 discussion')).toBeVisible();
+        sendRelease.resolve();
+        await expect(page.locator('#feedback-status')).toContainText(`Comment sent to ${project}/${artifact} · ${r1.revision_id}`);
+        await expect(page.locator('#thread-title')).toBeFocused();
+        await expect(page.getByText('Original R1 discussion')).toBeVisible();
+        const snapshot = await feedbackSnapshot(request, artifact, r1.revision_id);
+        expect(snapshot.threads.flatMap(item => item.comments).map(comment => comment.body)).toEqual(['Original R1 discussion', body]);
+        expect((await feedbackSnapshot(request, artifact, r3.revision_id)).threads).toEqual([]);
+        await key('Open latest revision');
+        if (basis === 'quote') await key('Keep work and switch');
+        await assertViewed('R3', r3);
+        await key('Return to discussion');
+        await expect(page.getByText('Original R1 discussion')).toBeVisible();
+      } finally {
+        sendRelease.resolve();
+      }
+    } finally {
+      release.resolve();
+      previewRelease.resolve();
+    }
+  });
+}
+
+test('revision switching preserves work on stale and missing responses and discards only on success', async ({ page, context, request }) => {
+  const artifact = 'p15-discard-after-load';
+  const first = await publish(request, artifact, 'POST', reviewSite('R1'));
+  const r1Path = revision(artifact, first.revision_id) + '/preview/';
+  const second = await publish(request, artifact, 'PUT', reviewSite('R2'));
+  const r2Path = revision(artifact, second.revision_id) + '/preview/';
+  const original = await postFeedback(request, artifact, first.revision_id, first.artifact_id, 2002, 'Return here');
+  const key = name => page.getByRole('button', { name, exact: true }).press('Enter');
+  const composer = page.getByRole('textbox', { name: 'Comment', exact: true });
+  const held = deferred();
+  const release = deferred();
+
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto(r1Path);
+  await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${second.revision_id}`);
+  await key('Comments');
+  await page.locator(`[data-thread-id="${original.thread_id}"]`).press('Enter');
+  await key('Comment on this revision');
+  await composer.fill('Discard only after loading a revision.');
+  await key('Open latest revision');
+  await key('Copy unsent text');
+  await expect(page.locator('#revision-announcement')).toHaveText('Unsent text copied.');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('Discard only after loading a revision.');
+  await page.route(r2Path, async route => {
+    const response = await route.fetch();
+    held.resolve();
+    await release.promise;
+    await route.fulfill({ response }).catch(() => {});
+  });
+  const responseReleased = deferred();
+  page.on('requestfailed', outgoing => {
+    if (new URL(outgoing.url()).pathname === r2Path) responseReleased.resolve();
+  });
+  try {
+    await key('Discard unsent work and switch');
+    await held.promise;
+    await key('Return to discussion');
+    await expect(page.getByText('Return here')).toBeVisible();
+    release.resolve();
+    await responseReleased.promise;
+    await expect(page).toHaveURL(r1Path);
+    await expect(composer).toHaveValue('Discard only after loading a revision.');
+  } finally {
+    release.resolve();
+  }
+
+  await page.unroute(r2Path);
+  await page.route(r2Path, route => route.fulfill({ status: 404 }), { times: 1 });
+  await key('Open latest revision');
+  await key('Discard unsent work and switch');
+  await expect(page.locator('#revision-announcement')).toContainText('unavailable (404)');
+  await expect(page.locator('#revision-link')).toHaveAttribute('href', r1Path);
+  await expect(composer).toHaveValue('Discard only after loading a revision.');
+
+  await key('Open latest revision');
+  await key('Discard unsent work and switch');
+  await expect(page).toHaveURL(r2Path);
+  await expect(page.locator('#draft-section')).toBeHidden();
+  await expect(page.locator('.draft-button')).toHaveCount(0);
+  expect((await feedbackSnapshot(request, artifact, first.revision_id)).summary.comment_count).toBe(1);
+});
+
+test('a late metadata snapshot cannot present an older revision as newer', async ({ page, request }) => {
+  const artifact = 'p15-stale-observation';
+  const r1 = await publish(request, artifact, 'POST', reviewSite('R1'));
+  const metadataPath = `/_aidrop/meta/${project}/${artifact}`;
+  const held = deferred();
+  const release = deferred();
+  await page.route(metadataPath, async route => {
+    const response = await route.fetch();
+    held.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+  await page.goto(latest(artifact));
+  await page.clock.runFor(1);
+  try {
+    await held.promise;
+    const r2 = await publish(request, artifact, 'PUT', reviewSite('R2'));
+    const thread = await postFeedback(request, artifact, r2.revision_id, r2.artifact_id, 2003, 'Discussion published after the check');
+    await page.getByRole('button', { name: 'Comments', exact: true }).press('Enter');
+    await page.getByRole('button', { name: 'Include other revisions', exact: true }).press('Enter');
+    await page.locator(`[data-thread-id="${thread.thread_id}"]`).press('Enter');
+    await expect(page.frameLocator('#artifact-frame').getByRole('heading', { name: 'Browse R2' })).toBeVisible();
+    await expect(page.locator('#thread-title')).toBeFocused();
+    release.resolve();
+    await expect(page.locator('#latest-revision')).toHaveText(`Latest unknown · last observed ${r1.revision_id}`);
+    await expect(page.locator('#revision-update')).toBeHidden();
+    await expect(page.locator('#thread-title')).toBeFocused();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.clock.runFor(15_000);
+    await expect(page.locator('#latest-revision')).toHaveText(`Latest observed ${r2.revision_id}`);
+    await expect(page.locator('#revision-link')).toHaveAttribute('href', revision(artifact, r2.revision_id) + '/preview/');
+  } finally {
+    release.resolve();
+  }
+});

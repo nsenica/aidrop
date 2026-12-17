@@ -92,9 +92,14 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
     #projection-selection { min-height: 7rem; max-height: 16rem; overflow: auto; padding: 8px; border: 1px solid #e2e8f0; border-radius: 7px; background: #fafbfd; white-space: pre-wrap; overflow-wrap: anywhere; }
     #projection-selection:focus { outline: 2px solid #617dcc; outline-offset: 2px; }
     #projection-meta { color: #5c6b83; font-size: .73rem; overflow-wrap: anywhere; }
-    .new-revision-notice { color: #715515; }
+    .revision-controls { background: #fff; padding: 6px clamp(12px, 3vw, 24px); border-bottom: 1px solid #dfe5ef; overflow-wrap: anywhere; }
+    .revision-controls p { margin: 4px 0; }
+    .revision-controls .form-actions { align-items: center; }
+    .revision-controls .form-actions[hidden] { display: none; }
+    .revision-controls button { min-height: 32px; padding: 4px 8px; }
+    .revision-controls .suggestion { margin-top: 6px; }
     @media (max-width: 900px) {
-      .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(14rem, 1fr) auto; }
+      .workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(22rem, 1fr) auto; }
       .workspace.panel-open { grid-template-columns: minmax(0, 1fr); }
       .preview { min-height: 22rem; }
       #comments-panel { max-height: 46vh; }
@@ -105,7 +110,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
       .breadcrumbs [aria-current="page"] { max-width: 45vw; }
       .toolbar-actions { margin-left: auto; }
       .revision-link { display: inline-flex; min-height: 36px; align-items: center; }
-      .workspace { gap: 7px; padding: 7px; grid-template-rows: minmax(14rem, 1fr) auto; }
+      .workspace { gap: 7px; padding: 7px; grid-template-rows: minmax(18rem, 1fr) auto; }
       .preview { min-height: 18rem; }
       #comments-panel { max-height: 55vh; padding: 11px; }
     }
@@ -126,6 +131,31 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         <button id="comments-toggle" type="button" aria-controls="comments-panel" aria-expanded="false" {{if .Legacy}}disabled title="Comments require retained revisions"{{end}}>Comments</button>
       </div>
     </header>
+    {{if .RevisionURL}}<section id="revision-controls" class="revision-controls" aria-label="Revision navigation">
+      <div class="form-actions">
+        <p id="viewed-revision" class="muted" tabindex="-1">Viewing revision {{.RevisionID}}</p>
+        <p id="latest-revision" class="muted">Latest unknown</p>
+        <a id="latest-link" class="revision-link" href="/p/{{.Project}}/{{.Artifact}}/" target="_blank" rel="noopener">Stable latest link (new tab)</a>
+        <button id="open-latest" type="button" hidden>Open latest revision</button>
+        <button id="return-discussion" type="button" hidden>Return to discussion</button>
+      </div>
+      <div id="revision-update" class="form-actions" hidden>
+        <span>A newer revision is available. Switching opens its start page and may reset embedded form state.</span>
+        <button id="dismiss-update" type="button">Dismiss update notice</button>
+      </div>
+      <p id="revision-announcement" class="muted" role="status"></p>
+      <section id="revision-switch" class="suggestion" aria-labelledby="revision-switch-title" hidden>
+        <strong id="revision-switch-title">Switch revision with work in progress</strong>
+        <p id="revision-switch-details" class="muted"></p>
+        <div class="form-actions">
+          <button id="stay-revision" type="button">Stay here</button>
+          <button id="finish-work" type="button">Finish here</button>
+          <button id="copy-work" type="button">Copy unsent text</button>
+          <button id="keep-work" type="button">Keep work and switch</button>
+          <button id="discard-work" type="button">Discard unsent work and switch</button>
+        </div>
+      </section>
+    </section>{{end}}
     <section id="navigation-suggestion" class="suggestion" role="status" aria-live="polite" aria-label="Linked artifact suggestion" hidden>
       <strong>Linked artifact suggestion</strong>
       <p id="navigation-label" class="muted"></p>
@@ -141,6 +171,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
         <div>
           <p id="panel-status" class="status" role="status" aria-live="polite"></p>
           <p id="feedback-status" class="status" role="status"></p>
+          <button id="sent-discussion" type="button" hidden>Open sent discussion</button>
         </div>
         <section class="panel-section" aria-labelledby="revision-summary-title">
           <h2 id="revision-summary-title">This published revision</h2>
@@ -176,12 +207,12 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
           <p id="public-feedback-notice" class="muted">Feedback is public.</p>
           <label for="comment-body">Comment<textarea id="comment-body" aria-describedby="public-feedback-notice comment-body-error"></textarea></label>
           <p id="comment-body-error" class="muted" role="status"></p>
-          <div class="form-actions"><button id="send-comment" class="primary" type="button">Send</button><button id="close-draft" type="button">Close draft</button></div>
+          <div class="form-actions"><button id="send-comment" class="primary" type="button">Send</button><button id="open-draft-revision" type="button" hidden>Open draft revision</button><button id="close-draft" type="button">Close draft</button></div>
           <p id="retry-status" class="status" role="status" aria-live="polite"></p>
         </section>
         <section id="draft-list-section" class="panel-section" hidden><h2>Saved in this page</h2><div id="draft-list" class="draft-list"></div></section>
-        <section id="thread-section" class="panel-section"><h2>Comments on this revision</h2><div id="thread-list" class="thread-list"></div><button id="more-threads" type="button" hidden>Load more threads</button></section>
-        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title">Thread</h2><p id="thread-provenance" class="muted"></p><blockquote id="thread-context" class="suggestion" hidden></blockquote><div id="comment-list" class="comments-list"></div><button id="more-comments" type="button" hidden>Load more replies</button><button id="reply-thread" type="button">Reply</button></section>
+        <section id="thread-section" class="panel-section"><h2 id="thread-list-title">Comments on this revision</h2><button id="all-discussions" type="button" aria-pressed="false">Include other revisions</button><div id="thread-list" class="thread-list"></div><button id="more-threads" type="button" hidden>Load more threads</button></section>
+        <section id="thread-detail" class="panel-section" hidden><h2 id="thread-title" tabindex="-1">Thread</h2><p id="thread-provenance" class="muted"></p><blockquote id="thread-context" class="suggestion" hidden></blockquote><div id="comment-list" class="comments-list"></div><button id="more-comments" type="button" hidden>Load more replies</button><button id="reply-thread" type="button">Reply</button></section>
         <details id="stored-source" class="panel-section" {{if or .Legacy (eq .Format "text/markdown")}}hidden{{end}}>
           <summary>Choose saved text</summary>
           <p class="muted">Service-generated text from the independently chosen file and this pinned revision. It describes stored source, not the live page.</p>
@@ -193,7 +224,7 @@ var artifactViewerTemplate = template.Must(template.New("artifact-viewer").Parse
       </aside>
     </div>
   </main>
-  <script src="/assets/review-shell.js" defer></script>
+  <script src="/assets/review-shell.js?v=2" defer></script>
 </body>
 </html>
 `))

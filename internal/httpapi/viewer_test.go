@@ -26,7 +26,9 @@ func TestArtifactViewerEscapesLabelsAndFramesPublishedContent(t *testing.T) {
 		"sandbox=\"allow-scripts\"",
 		"id=\"comments-toggle\"",
 		"id=\"stored-source\"",
-		"src=\"/assets/review-shell.js\"",
+		"src=\"/assets/review-shell.js?v=2\"",
+		"id=\"viewed-revision\"",
+		"id=\"latest-link\"",
 	} {
 		if !strings.Contains(contents, want) {
 			t.Errorf("viewer does not contain %q: %s", want, contents)

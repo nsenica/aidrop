@@ -109,8 +109,20 @@ Markdown, HTML and ZIP revisions use the shared review shell when retained
 revision metadata is available. Publishing again does not switch an open
 shell. **This revision (new tab)** opens the selected revision's shareable
 URL in a separate tab and keeps unsent quotes and drafts in the original
-viewer. You can also construct the revision-qualified URL from the
-publication's `revision_id`.
+viewer. **Stable latest link (new tab)** resolves the artifact again when
+opened. You can also construct the exact URL from the publication's
+`revision_id`.
+
+The revision bar shows the revision selected in this tab separately from the
+latest successful metadata observation. When a different latest revision is
+observed, **Open latest revision** opens that exact version in the same shell.
+Publishing again during a switch leaves the explicitly chosen destination intact.
+The notice can be dismissed for this artifact and revision in the current tab.
+The open action remains available after dismissal. A failed check shows latest
+as unknown, and a previous observation may be offered as a last known revision.
+After artifact deletion or replacement, the stable latest link can start a new
+view when a publication is available again. The older tab keeps its original
+identity and cannot redirect a draft to the new artifact.
 Unqualified direct file and embedded URLs remain latest aliases for existing
 clients. The embedded alias accepts standalone HTML at its root and ZIP at
 its root or an extracted path. It returns `404 route not found` for Markdown
@@ -168,6 +180,25 @@ navigation behavior can leave the revision or remain unavailable.
 Each in-shell history entry retains the immutable artifact and revision context
 shown when it was created, so Back and Forward restore that selection even if a
 latest alias has advanced since then.
+
+**Include other revisions** deliberately broadens the thread list to
+retained revisions of this artifact. Open a thread to load its original
+revision. **Return to discussion** reopens the most recently viewed discussion
+for this artifact after a switch. **Open sent discussion** can take you to the
+thread confirmed by a completed send. Availability of a new version says
+nothing about whether a particular comment was addressed. Sending a reply
+leaves the thread's resolution state as it was.
+
+An in-shell revision switch with work on the departing revision offers stay,
+finish, copy, keep while switching, or discard after a successful switch.
+Pending and uncertain sends must be kept. The composer shows the originating
+revision and captured attribution at Send and can reopen the draft's
+revision. Kept drafts, manually supplied quotes, and selected saved passages
+remain in memory in this viewer tab. A pending native Markdown selection
+requires confirmation before departure to become a draft. Switches open the
+target revision's start page. A nested site path or embedded form state may be
+unavailable there. The shell uses the revision's own start page and does not
+carry the publisher frame's reported location forward.
 
 The shell can also list retained HTML files and display the selected file's
 service-generated stored text. Its UI shows that file path, digest, mapping
@@ -272,6 +303,16 @@ response has `Cache-Control: public, no-cache` and a strong ETag containing
 the quoted revision ID. Revalidate with `If-None-Match` to receive an empty
 `304 Not Modified` when the revision still matches. A missing artifact
 returns 404. Preview and source requests still use `no-store`.
+
+The viewer checks on entry and every 60 seconds with ±10% jitter while visible.
+Window focus and tab visibility can bring a check forward once at least
+15 seconds have elapsed since the last attempt. Hidden tabs schedule no new
+checks. One request at a time has a five-second timeout. Consecutive failures
+wait 2, 4, 8 and then 15 minutes, or longer when indicated by a valid
+`Retry-After` delay or HTTP date. Focus and visibility honor that deadline.
+These are viewer timings. Each check transfers only the two identities on a
+changed response or an empty conditional 304. Publication content, diagram
+assets and feedback are requested by their own deliberate actions.
 
 ### Conditional publication and uncertain outcomes
 
