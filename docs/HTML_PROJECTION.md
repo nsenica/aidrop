@@ -79,3 +79,14 @@ The index is derived lazily in process for an operation and is never written to 
 `TestHTMLProjectionAgainstLiveZIPRevisions` starts the production Go HTTP handler on a loopback listener with a disposable v2 repository. It uploads a ZIP, runs the adapter, publishes a second revision, and verifies the first archive, file, projection, stored coordinates, source excerpt, policy headers and relative assets through pinned revision paths. `TestHTMLProjectionWorkLimitsAgainstUploadedZIP` covers an accepted multi-file ZIP with oversized HTML and excessive blocks, plus rejection of an upload above the ZIP entry limit. The shared review shell uses the adapter through the revision-bound `R/review/stored-projection-v1` route: it pages eligible HTML paths, serves inert text for an explicitly selected file and relies on feedback validation against the retained source when a selection is sent. Chromium tests exercise this route, source selection, retries and publisher CSP with the real Go service. These checks cover the declared HTML subset and the tested Chromium path; they do not establish active-page provenance or a dedicated screen-reader assessment.
 
 Measure in-process parsing, loading and matching, plus a bounded excerpt from a large source, with `go test ./internal/htmlprojection ./internal/storage -p 1 -run '^$' -bench '^BenchmarkHTML' -benchmem`. The excerpt benchmark reads 2 KiB from an 8 MiB immutable file and includes the bounded revision-metadata lookup.
+
+
+## Original-context transport
+
+The [public feedback API](FEEDBACK_API.md#original-context-and-retained-files)
+adapts the raw range reader for UTF-8-safe byte excerpts. It also exposes a
+manifest inventory of eligible text files, including JavaScript dependencies,
+without including those files in HTML prose matching. The existing
+`ReadHTMLSource` contract stays byte-oriented. The transport carries the
+opaque candidate checkpoint in a bounded service-local cache and rechecks the
+original artifact and revision before resuming.

@@ -24,11 +24,12 @@ import (
 const maxHTMLBody = 5 << 20
 
 type server struct {
-	bearerToken    string
-	allowedOrigins []string
-	repository     *storage.Repository
-	mermaidGzip    []byte
-	plantUMLGzip   map[string][]byte
+	originalCursors originalCursors
+	bearerToken     string
+	allowedOrigins  []string
+	repository      *storage.Repository
+	mermaidGzip     []byte
+	plantUMLGzip    map[string][]byte
 }
 
 // NewHandler builds the public and management routes for the service.

@@ -34,11 +34,14 @@ var (
 	htmlWorkSlots        = make(chan struct{}, maxHTMLWork)
 )
 
-// HTMLRevision identifies a committed artifact and revision independently of latest.
-type HTMLRevision struct {
+// RetainedRevision identifies a committed artifact and revision independently of latest.
+type RetainedRevision struct {
 	Project, Artifact      string
 	ArtifactID, RevisionID string
 }
+
+// HTMLRevision is the retained identity used by the HTML projection adapter.
+type HTMLRevision = RetainedRevision
 
 type HTMLFile struct {
 	htmlprojection.File
@@ -229,6 +232,18 @@ type htmlRevisionWork struct {
 }
 
 func (r *Repository) openHTMLRevision(ctx context.Context, ref HTMLRevision) (*htmlRevisionWork, error) {
+	work, err := r.openRetainedTextRevision(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	if work.record.Format != FormatHTML && work.record.Format != FormatZIP {
+		work.close()
+		return nil, htmlprojection.ErrUnsupported
+	}
+	return work, nil
+}
+
+func (r *Repository) openRetainedTextRevision(ctx context.Context, ref HTMLRevision) (*htmlRevisionWork, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -271,8 +286,6 @@ func (r *Repository) openHTMLRevision(ctx context.Context, ref HTMLRevision) (*h
 		switch {
 		case record.ArtifactID != ref.ArtifactID:
 			err = ErrNotFound
-		case record.Format != FormatHTML && record.Format != FormatZIP:
-			err = htmlprojection.ErrUnsupported
 		case len(record.revision.Files) > maxHTMLManifestFiles:
 			err = htmlprojection.ErrLimit
 		default:

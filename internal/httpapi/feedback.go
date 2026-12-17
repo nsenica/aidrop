@@ -180,6 +180,9 @@ func (s *server) registerFeedbackRoutes(mux *http.ServeMux) {
 	}
 
 	register(feedbackRESTBase+"/schema", http.MethodGet, "Content-Type", s.feedbackSchema)
+	for _, spec := range originalOperationSpecs {
+		register(feedbackRESTBase+spec.path, http.MethodGet, "Content-Type", s.originalREST(spec.op))
+	}
 	register(feedbackRESTBase+"/summary", http.MethodGet, "Content-Type", s.feedbackSummary)
 	register(feedbackRESTBase+"/discussions", http.MethodGet, "Content-Type", s.feedbackDiscussions)
 	register(feedbackRESTBase+"/events", http.MethodGet, "Content-Type", s.feedbackDeltas)
@@ -1799,7 +1802,7 @@ func buildFeedbackSchema() map[string]any {
 	queryTargetBytes := map[string]any{"type": "string", "pattern": "^(?:10(?:2[4-9]|[3-9][0-9])|1[1-9][0-9]{2}|[2-9][0-9]{3}|1[0-5][0-9]{3}|16(?:[0-2][0-9]{2}|3[0-7][0-9]|38[0-4]))$", "default": "8192", "description": "canonical decimal serialized-byte target, 1024–16384; a single whole item may exceed the target but never the hard page limit"}
 	queryCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": feedbackCursorLimit, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url cursor; current v2 responses are 91 characters"}
 	syncCursor := map[string]any{"type": "string", "minLength": 1, "maxLength": discussionCursorMax, "pattern": "^[A-Za-z0-9_-]+$", "description": "opaque unpadded base64url synchronization cursor; v2 responses are 78 characters"}
-	return map[string]any{
+	schema := map[string]any{
 		"$schema":        "https://json-schema.org/draft/2020-12/schema",
 		"schema_version": 1,
 		"service":        "AI Drop public feedback API",
@@ -1965,6 +1968,8 @@ func buildFeedbackSchema() map[string]any {
 			"/mcp remains bearer-authenticated. Publication, update, deletion and moderation remain management-authenticated.",
 		},
 	}
+	extendOriginalSchema(schema)
+	return schema
 }
 
 func feedbackSyncResponseDefinitions(id map[string]any) map[string]any {

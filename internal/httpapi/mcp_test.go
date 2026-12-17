@@ -36,7 +36,7 @@ func TestMCPHTTPToolsShareRESTOperations(t *testing.T) {
 	}
 	wantTools := []string{
 		"delete_artifact", "delete_project", "feedback_create", "feedback_deltas", "feedback_discover",
-		"feedback_get_thread", "feedback_moderate", "feedback_reply", "feedback_summary",
+		"feedback_get_thread", "feedback_moderate", "feedback_original_context", "feedback_reply", "feedback_revision_excerpt", "feedback_revision_files", "feedback_summary",
 		"get_artifact", "list_artifacts", "list_projects", "publish_artifact", "read_artifact_file", "update_artifact",
 	}
 	gotTools := make([]string, 0, len(tools.Tools))

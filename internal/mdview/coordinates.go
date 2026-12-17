@@ -106,14 +106,33 @@ func ValidateSource(revision RevisionRef, source []byte, selection SourceSelecti
 		return VerifiedSourceAnchor{}, ErrOriginMismatch
 	}
 	start, end := selection.StartByte, selection.EndByte
-	if start < 0 || start >= end || end > len(source) || !utf8.RuneStart(source[start]) ||
-		(end < len(source) && !utf8.RuneStart(source[end])) {
+	if start < 0 || start >= end || end > len(source) {
 		return VerifiedSourceAnchor{}, ErrInvalidRange
 	}
-	if string(source[start:end]) != selection.Quote {
-		return VerifiedSourceAnchor{}, ErrQuoteMismatch
+	if err := ValidateRetainedSourceRange(revision, source[start:min(end+1, len(source))], selection); err != nil {
+		return VerifiedSourceAnchor{}, err
 	}
 	return VerifiedSourceAnchor{selection, "verified_source"}, nil
+}
+
+// ValidateRetainedSourceRange checks the saved selection against an already
+// identity- and digest-bound range, plus one lookahead byte unless at EOF.
+func ValidateRetainedSourceRange(revision RevisionRef, part []byte, selection SourceSelection) error {
+	if selection.Version != SourceVersion {
+		return ErrVersionMismatch
+	}
+	if !revision.valid() || selection.Origin.RevisionRef != revision {
+		return ErrOriginMismatch
+	}
+	length := selection.EndByte - selection.StartByte
+	if selection.StartByte < 0 || length < 1 || length > len(part) ||
+		!utf8.Valid(part[:length]) || (length < len(part) && !utf8.RuneStart(part[length])) {
+		return ErrInvalidRange
+	}
+	if string(part[:length]) != selection.Quote {
+		return ErrQuoteMismatch
+	}
+	return nil
 }
 
 // ValidateRendered rebuilds no source coordinates from browser claims. Callers

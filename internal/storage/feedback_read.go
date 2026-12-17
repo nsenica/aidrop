@@ -25,13 +25,26 @@ type FeedbackReadLimits struct {
 	MaxEvents        int
 }
 
-var ErrFeedbackReadLimit = errors.New("feedback read exceeds bounded-work limits")
+var (
+	ErrFeedbackReadLimit = errors.New("feedback read exceeds bounded-work limits")
+	ErrFeedbackReadBusy  = errors.New("feedback is busy with a concurrent mutation")
+)
 
 // ReadFeedbackBounded reads the current artifact identity, retained revision
 // index and feedback snapshot under one artifact lock. An empty ArtifactID
 // selects the current identity; a nonempty one also asserts the expected
 // identity.
 func (r *Repository) ReadFeedbackBounded(ctx context.Context, ref FeedbackArtifact, limits FeedbackReadLimits) (*FeedbackView, error) {
+	return r.readFeedbackBounded(ctx, ref, limits, false)
+}
+
+// TryReadFeedbackBounded applies the same snapshot validation without waiting
+// behind a mutation. An original-context request can retry under contention.
+func (r *Repository) TryReadFeedbackBounded(ctx context.Context, ref FeedbackArtifact, limits FeedbackReadLimits) (*FeedbackView, error) {
+	return r.readFeedbackBounded(ctx, ref, limits, true)
+}
+
+func (r *Repository) readFeedbackBounded(ctx context.Context, ref FeedbackArtifact, limits FeedbackReadLimits, tryLock bool) (*FeedbackView, error) {
 	if r.volume == nil {
 		return nil, ErrRevisionStorageUnavailable
 	}
@@ -50,7 +63,16 @@ func (r *Repository) ReadFeedbackBounded(ctx context.Context, ref FeedbackArtifa
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	unlock := r.lockArtifact(ref.Project, ref.Artifact, false)
+	var unlock func()
+	if tryLock {
+		var acquired bool
+		unlock, acquired = r.tryLockArtifactRead(ref.Project, ref.Artifact)
+		if !acquired {
+			return nil, ErrFeedbackReadBusy
+		}
+	} else {
+		unlock = r.lockArtifact(ref.Project, ref.Artifact, false)
+	}
 	defer unlock()
 
 	readMetadata := func(path string) ([]byte, error) {
