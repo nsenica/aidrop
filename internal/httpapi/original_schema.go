@@ -48,7 +48,7 @@ func registerOriginalMCPTools(server *mcp.Server, app *server) {
 			if call, ok := req.(*mcp.CallToolRequest); method == "tools/call" && ok && call.Params != nil {
 				for _, spec := range originalOperationSpecs {
 					if call.Params.Name == spec.name {
-						if err := validateMCPRawFeedbackArguments(call, false); err != nil {
+						if err := validateOriginalMCPArguments(call, spec.op); err != nil {
 							return feedbackMCPError(err, ""), nil
 						}
 						break
@@ -85,6 +85,26 @@ func registerOriginalMCPTools(server *mcp.Server, app *server) {
 			return mcpSuccess(spec.summary, body), nil, nil
 		})
 	}
+}
+
+func validateOriginalMCPArguments(call *mcp.CallToolRequest, op contextOperation) error {
+	body := call.Params.Arguments
+	if op != originalExcerpt || len(body) <= feedbackRawBodyLimit {
+		return validateMCPRawFeedbackArguments(call, false)
+	}
+	if err := validateMCPRawFeedbackArgumentsWithLimit(call, false, excerptMCPWireLimit); err != nil {
+		return err
+	}
+	// Only a single valid top-level cursor earns the extra encoded bytes.
+	raw, found, err := rawTopLevelJSONField(body, "cursor")
+	if err != nil || !found {
+		return feedbackError(http.StatusRequestEntityTooLarge, "payload_too_large", "excerpt tool input without a cursor exceeds 8192 bytes")
+	}
+	var token string
+	if json.Unmarshal(raw, &token) != nil || !storage.ValidRevisionID(token) {
+		return invalidOriginalCursor()
+	}
+	return nil
 }
 
 func originalMCPOutput(op contextOperation, defs map[string]any) map[string]any {
@@ -153,6 +173,13 @@ func originalInputSchema(op contextOperation, mcp bool) map[string]any {
 		}
 	}
 	schema["x-maxEncodedBytes"] = feedbackRawBodyLimit
+	if op == originalExcerpt {
+		schema["x-maxEncodedBytesWithoutCursor"] = feedbackRawBodyLimit
+		schema["x-maxEncodedBytes"] = excerptQueryWireLimit
+		if mcp {
+			schema["x-maxEncodedBytes"] = excerptMCPWireLimit
+		}
+	}
 	return schema
 }
 
@@ -176,13 +203,14 @@ func extendOriginalSchema(schema map[string]any) {
 	schema["original_context_contract"] = map[string]any{
 		"limits": map[string]any{
 			"raw_query_or_arguments_bytes": feedbackRawBodyLimit, "excerpt_utf8_bytes": storage.RetainedTextExcerptBytes,
+			"excerpt_raw_query_bytes_with_cursor": excerptQueryWireLimit, "excerpt_raw_arguments_bytes_with_cursor": excerptMCPWireLimit,
 			"encoded_excerpt_text_bytes": contextFileLimit, "context_envelope_bytes": contextEnvelopeLimit,
 			"files_envelope_bytes": contextFileLimit, "files_per_page": storage.RetainedTextPageFiles,
 			"contributions_per_match_per_page": contextRangesPerPage,
-			"cursor_chars":                     32, "cursor_ttl_seconds": int(contextCursorTTL.Seconds()), "cursor_cache_entries": contextCursorEntries,
+			"cursor_chars":                     contextCursorChars, "cursor_ttl_seconds": int(contextCursorTTL.Seconds()), "cursor_cache_entries": contextCursorEntries,
 		},
 		"byte_intervals": "half-open offsets in the original file, measured in UTF-8 bytes; projection coordinates are separate and use UTF-16 code units",
-		"cursor":         "opaque and service-local; bound to operation, project, artifact and revision identity and the effective query. Repeat that query with the returned cursor. Expiry, eviction or restart require repeating the first request. Use next_cursor for search/file/byte progress and evidence_cursor for additional contributions.",
+		"cursor":         "opaque and service-local; bound to operation, project, artifact and revision identity and the effective query. Repeat that query with the returned cursor. Excerpt continuations reserve the encoded bytes for one cursor. Append &cursor=<token> to the REST query or add the compact cursor member to the MCP arguments. Expiry, eviction or restart require repeating the first request. Use next_cursor for search/file/byte progress and evidence_cursor for additional contributions.",
 		"coverage":       "unique and missing require full supported prose coverage. Ambiguous means at least two stored-text matches. Unsupported or unreadable files and bounded work can leave incomplete coverage. Historical verification is independent of recovery outcome; live_page_verified is always false.",
 		"dependencies":   "inventory reports retained eligible text files, not resolved imports or runtime dependencies; JavaScript and other assets are never searched as HTML prose.",
 	}

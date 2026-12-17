@@ -433,12 +433,16 @@ func feedbackMCPInputSchemas() map[string]any {
 }
 
 func validateMCPRawFeedbackArguments(request *mcp.CallToolRequest, anchor bool) error {
+	return validateMCPRawFeedbackArgumentsWithLimit(request, anchor, feedbackRawBodyLimit)
+}
+
+func validateMCPRawFeedbackArgumentsWithLimit(request *mcp.CallToolRequest, anchor bool, limit int) error {
 	if request == nil || request.Params == nil || len(request.Params.Arguments) == 0 {
 		return feedbackError(http.StatusBadRequest, "invalid_feedback", "feedback tool arguments must be one strict JSON object")
 	}
 	body := request.Params.Arguments
-	if len(body) > feedbackRawBodyLimit {
-		return feedbackError(http.StatusRequestEntityTooLarge, "payload_too_large", "feedback tool input exceeds 8192 bytes")
+	if len(body) > limit {
+		return feedbackError(http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("feedback tool input exceeds %d bytes", limit))
 	}
 	// The SDK's typed input can contain replacement characters introduced
 	// during schema validation. Check the original bytes before using it.

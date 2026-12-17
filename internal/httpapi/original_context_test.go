@@ -485,6 +485,115 @@ func TestOriginalExcerptBoundsEscapedTextAndLargeFile(t *testing.T) {
 	}
 }
 
+func TestOriginalExcerptContinuationAtRequestLimits(t *testing.T) {
+	handler, _ := newFeedbackTestServiceOverListener(t)
+	const artifact = "excerpt-budget"
+	const baseLimit = 8192
+	const tail = "🦊tail"
+	module := strings.Repeat("é", 1023) + tail
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(module)))
+	pathPrefix := strings.Repeat(strings.Repeat("%", 220)+"/", 12)
+	query := url.Values{
+		"artifact_id": {strings.Repeat("0", 32)}, "file_sha256": {digest},
+		"start_byte": {"0"}, "limit_bytes": {"2048"}, "file_path": {pathPrefix + ".mjs"},
+	}
+	modulePath := pathPrefix + strings.Repeat("x", baseLimit-len(query.Encode())) + ".mjs"
+	meta := uploadFeedbackTestArtifact(t, handler, http.MethodPost, originalTestProject, artifact, "application/zip",
+		makeHTMLTestStoreZIP(t, map[string][]byte{"index.html": []byte("<p>R1</p>"), modulePath: []byte(module)}))
+	uploadFeedbackTestArtifact(t, handler, http.MethodPut, originalTestProject, artifact, "text/html", []byte("<p>R2</p>"))
+	prefix := originalTestBase(artifact) + "/revisions/" + meta.RevisionID
+	inventory := originalTestJSON[originalFilesResponse](t,
+		originalTestGET(handler, prefix+"/files", url.Values{"artifact_id": {meta.ArtifactID}}), contextFileLimit)
+	var file storage.RetainedTextFile
+	for _, entry := range inventory.Files {
+		if entry.Path == modulePath {
+			file = entry
+		}
+	}
+	if file.SHA256 != digest {
+		t.Fatal("inventory did not return the pinned module path and digest")
+	}
+	query.Set("artifact_id", meta.ArtifactID)
+	query.Set("file_path", file.Path)
+	query.Set("file_sha256", file.SHA256)
+
+	assertFirst := func(t *testing.T, page originalExcerptResponse) {
+		t.Helper()
+		if page.ArtifactID != meta.ArtifactID || page.RevisionID != meta.RevisionID || page.File != file || page.Units != "bytes" ||
+			page.Start != 0 || page.End != 2046 || page.Text != module[:2046] || page.Complete || len(page.Next) != 32 {
+			t.Fatalf("first page did not stop at the pinned UTF-8 boundary: [%d,%d), complete=%t", page.Start, page.End, page.Complete)
+		}
+	}
+	assertTail := func(t *testing.T, page originalExcerptResponse) {
+		t.Helper()
+		if page.ArtifactID != meta.ArtifactID || page.RevisionID != meta.RevisionID || page.File != file || page.Units != "bytes" ||
+			page.Start != 2046 || page.End != int64(len(module)) || page.Text != tail || !page.Complete || page.Next != "" {
+			t.Fatalf("continuation did not return the pinned UTF-8 tail: [%d,%d) %q, complete=%t", page.Start, page.End, page.Text, page.Complete)
+		}
+	}
+	t.Run("REST", func(t *testing.T) {
+		base := query.Encode()
+		get := func(raw string) *httptest.ResponseRecorder {
+			return feedbackJSONRequest(handler, http.MethodGet, prefix+"/excerpt?"+raw, nil, nil)
+		}
+		if len(base) != baseLimit {
+			t.Fatalf("base query has %d bytes, want %d", len(base), baseLimit)
+		}
+		first := originalTestJSON[originalExcerptResponse](t, get(base), contextEnvelopeLimit)
+		assertFirst(t, first)
+		continued := base + "&cursor=" + first.Next
+		assertTail(t, originalTestJSON[originalExcerptResponse](t, get(continued), contextEnvelopeLimit))
+		assertFeedbackError(t, get(base+"&"), http.StatusBadRequest, "invalid_query")
+		assertFeedbackError(t, get(continued+"&"), http.StatusBadRequest, "invalid_query")
+		assertFeedbackError(t, get(base+"&cursor="+strings.Repeat("g", 32)), http.StatusBadRequest, "invalid_context_cursor")
+		duplicate := strings.Replace(continued, "&start_byte=0", "", 1) + "&cursor="
+		assertFeedbackError(t, get(duplicate), http.StatusBadRequest, "invalid_query")
+		for _, change := range [][2]string{
+			{"x.mjs", "y.mjs"}, {digest, strings.Repeat("0", 64)}, {"start_byte=0", "start_byte=1"}, {"limit_bytes=2048", "limit_bytes=2047"},
+		} {
+			assertFeedbackError(t, get(strings.Replace(continued, change[0], change[1], 1)), http.StatusBadRequest, "invalid_context_cursor")
+		}
+	})
+	t.Run("MCP", func(t *testing.T) {
+		// Pad inside the object to reach the JSON byte cap without changing the scope.
+		fields := fmt.Sprintf(`{"project":%q,"artifact":%q,"artifact_id":%q,"revision_id":%q,"file_path":%q,"file_sha256":%q,"start_byte":0,"limit_bytes":2048`,
+			originalTestProject, artifact, meta.ArtifactID, meta.RevisionID, file.Path, file.SHA256)
+		base := fields + strings.Repeat(" ", baseLimit-len(fields)-1)
+		call := func(args string) *httptest.ResponseRecorder {
+			return originalTestMCP(handler, feedbackTestToken, "feedback_revision_excerpt", args)
+		}
+		assertError := func(args string, status int, code string) {
+			t.Helper()
+			res := originalTestJSON[struct {
+				Result originalTestMCPResult `json:"result"`
+			}](t, call(args), contextEnvelopeLimit).Result
+			var content struct {
+				Error struct {
+					Code   string `json:"code"`
+					Status int    `json:"http_status"`
+				} `json:"error"`
+			}
+			if !res.IsError || json.Unmarshal(res.StructuredContent, &content) != nil || content.Error.Code != code || content.Error.Status != status {
+				t.Fatalf("MCP error = %s, want %d %s", res.StructuredContent, status, code)
+			}
+		}
+		first := originalTestMCPPayload[originalExcerptResponse](t, call(base+"}"), contextEnvelopeLimit)
+		assertFirst(t, first)
+		cursorField := fmt.Sprintf(`,"cursor":%q}`, first.Next)
+		assertTail(t, originalTestMCPPayload[originalExcerptResponse](t, call(base+cursorField), contextEnvelopeLimit))
+		assertError(base+" }", http.StatusRequestEntityTooLarge, "payload_too_large")
+		assertError(base+" "+cursorField, http.StatusRequestEntityTooLarge, "payload_too_large")
+		assertError(base+fmt.Sprintf(`,"cursor":%q}`, strings.Repeat("g", 32)), http.StatusBadRequest, "invalid_context_cursor")
+		duplicate := base[:len(base)-(len(cursorField)-1)] + strings.TrimSuffix(cursorField, "}") + cursorField
+		assertError(duplicate, http.StatusBadRequest, "invalid_feedback")
+		for _, change := range [][2]string{
+			{"x.mjs", "y.mjs"}, {digest, strings.Repeat("0", 64)}, {`"start_byte":0`, `"start_byte":1`}, {`"limit_bytes":2048`, `"limit_bytes":2047`},
+		} {
+			assertError(strings.Replace(base+cursorField, change[0], change[1], 1), http.StatusBadRequest, "invalid_context_cursor")
+		}
+	})
+}
+
 func TestOriginalContextConcurrentCursorReplay(t *testing.T) {
 	handler, _ := newFeedbackTestServiceOverListener(t)
 	const artifact = "concurrent"

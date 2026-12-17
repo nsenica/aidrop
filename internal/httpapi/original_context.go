@@ -25,6 +25,10 @@ const (
 	contextCursorEntries   = 64
 	contextCursorTTL       = 2 * time.Minute
 	contextRangesPerPage   = 16
+	contextCursorBytes     = 16
+	contextCursorChars     = 2 * contextCursorBytes
+	excerptQueryWireLimit  = feedbackRawBodyLimit + len("&cursor=") + contextCursorChars
+	excerptMCPWireLimit    = feedbackRawBodyLimit + len(`,"cursor":""`) + contextCursorChars
 )
 
 type contextOperation string
@@ -89,7 +93,7 @@ func (c *originalCursors) save(entry originalCursor, now time.Time) (string, err
 	if !now.Before(entry.expires) {
 		return "", feedbackError(http.StatusConflict, "context_restart_required", "continuation expired; repeat the original request without a cursor")
 	}
-	var raw [16]byte
+	var raw [contextCursorBytes]byte
 	rand.Read(raw[:])
 	token := hex.EncodeToString(raw[:])
 	c.mu.Lock()
@@ -208,10 +212,15 @@ func parseOriginalQuery(r *http.Request, op contextOperation) (originalQuery, st
 	if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 		return q, "", invalidOriginalQuery("original context reads do not accept a request body")
 	}
-	if len(r.URL.RawQuery) > feedbackRawBodyLimit {
-		return q, "", invalidOriginalQuery("raw query exceeds 8192 bytes")
+	raw := r.URL.RawQuery
+	limit := feedbackRawBodyLimit
+	if op == originalExcerpt {
+		limit = excerptQueryWireLimit
 	}
-	values, err := url.ParseQuery(r.URL.RawQuery)
+	if len(raw) > limit {
+		return q, "", invalidOriginalQuery("raw query exceeds " + strconv.Itoa(limit) + " bytes")
+	}
+	values, err := url.ParseQuery(raw)
 	if err != nil {
 		return q, "", invalidOriginalQuery("query string is malformed")
 	}
@@ -224,6 +233,15 @@ func parseOriginalQuery(r *http.Request, op contextOperation) (originalQuery, st
 	}
 	if err := validateQueryNames(values, keys...); err != nil {
 		return q, "", err
+	}
+	token := values.Get("cursor")
+	if len(raw) > feedbackRawBodyLimit {
+		if token == "" {
+			return q, "", invalidOriginalQuery("raw query without a cursor exceeds 8192 bytes")
+		}
+		if !storage.ValidRevisionID(token) {
+			return q, "", invalidOriginalCursor()
+		}
 	}
 	q.ref.ArtifactID = values.Get("artifact_id")
 	q.ref.RevisionID = r.PathValue("revision")
@@ -243,7 +261,7 @@ func parseOriginalQuery(r *http.Request, op contextOperation) (originalQuery, st
 		}
 		q.limit = int(limit)
 	}
-	return q, values.Get("cursor"), nil
+	return q, token, nil
 }
 
 func (s *server) originalREST(op contextOperation) http.HandlerFunc {

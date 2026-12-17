@@ -320,8 +320,13 @@ Inventory pages contain at most 50 files and fit within an 8 KiB response
 budget. The selected text uses at most 2 KiB raw and 8 KiB when encoded as a
 JSON string. The context and excerpt budget is 12 KiB, including headroom
 for standard MCP framing and short client request IDs. A whole record that
-cannot fit yields `413 context_item_too_large`. Raw queries and MCP argument
-objects are capped at 8 KiB. Candidate and source work reuse the existing
+cannot fit yields `413 context_item_too_large`. Raw REST queries and JSON
+MCP argument objects have an 8,192-byte base limit. An excerpt continuation
+with a single valid cursor allows up to 8,232 raw REST query bytes or 8,236
+MCP argument bytes. This includes the
+40 bytes for `&cursor=<token>` in REST or 44 bytes for the compact JSON
+member `,"cursor":"<token>"` in MCP, using the returned token verbatim.
+Candidate and source work reuse the existing
 [retained text bounds](HTML_PROJECTION.md), including four HTML files per
 candidate batch, four concurrent retained-source operations and a 750 ms
 cooperative deadline. Bounded feedback snapshot limits apply before anchor
